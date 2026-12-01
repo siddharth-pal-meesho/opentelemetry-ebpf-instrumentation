@@ -102,13 +102,55 @@
           orig.serverEmit.call(this, event, ...args),
         );
       }
+      if (event === 'request') {
+        // One store per request: the connection's store is shared by every
+        // request it carries, and a call made after this response (when the
+        // connection may already carry the next request) must not be credited
+        // to either of them.
+        const conn = als.getStore();
+        const res = args[1];
+        if (conn && res && typeof res.once === 'function') {
+          const store = { incomingFd: conn.incomingFd, done: false };
+          const finish = () => {
+            store.done = true;
+          };
+          res.once('finish', finish);
+          res.once('close', finish);
+          return als.run(store, () => orig.serverEmit.call(this, event, ...args));
+        }
+      }
       return orig.serverEmit.call(this, event, ...args);
     };
+
+    // the request the current callback serves, if it is still being served
+    const liveStore = () => {
+      const store = als.getStore();
+      return store && !store.done ? store : undefined;
+    };
+
+    // An outgoing socket used outside any request is reported once with this
+    // value, so a mapping left by an earlier socket with the same fd number
+    // cannot credit it to an old request. Must match k_nodejs_no_request_fd in
+    // bpf/maps/nodejs_fd_map.h.
+    const noRequestFd = 9999;
+    const reportedNoRequest = Symbol('obi.reportedNoRequest');
+
+    function reportNoRequest(socket) {
+      const outFd = socket._handle && socket._handle.fd;
+      if (outFd == null || outFd < 0 || socket[reportedNoRequest] === outFd) {
+        return;
+      }
+      socket[reportedNoRequest] = outFd;
+      try {
+        fs.existsSync(`/dev/null/obi/${pad4(noRequestFd)}${pad4(outFd)}`);
+      } catch (_) {}
+    }
 
     function correlate(incomingFd, outFd, socket) {
       if (incomingFd < 0 || outFd < 0 || incomingFd === outFd) {
         return Promise.resolve();
       }
+      socket[reportedNoRequest] = undefined;
 
       if (debug_enabled) {
         const addr = socket.remoteAddress || 'unknown';
@@ -126,7 +168,7 @@
     }
 
     net.Socket.prototype.connect = function (...args) {
-      const store = als.getStore();
+      const store = liveStore();
       const sock = this;
       const result = orig.socketConnect.apply(this, args);
 
@@ -135,6 +177,8 @@
           const outFd = sock._handle && sock._handle.fd;
           correlate(store.incomingFd, outFd, sock);
         });
+      } else {
+        sock.once('connect', () => reportNoRequest(sock));
       }
 
       return result;
@@ -151,7 +195,7 @@
         return doWrite();
       }
 
-      const store = als.getStore();
+      const store = liveStore();
 
       if (store) {
         const outFd = this._handle && this._handle.fd;
@@ -166,6 +210,8 @@
           }
         }
         correlate(store.incomingFd, outFd, this);
+      } else {
+        reportNoRequest(this);
       }
 
       return doWrite();

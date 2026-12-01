@@ -4,9 +4,14 @@
 package nodejs
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/obi/pkg/config"
@@ -307,4 +312,62 @@ func TestV8MachineryFollowsRuntimeGate(t *testing.T) {
 	require.NotEqual(t, -1, gateStart, "RT gate not found in fdextractor.js")
 	require.Contains(t, src[:gateStart], "orig.gcObserver.disconnect()",
 		"gc observer teardown must run outside the RT gate")
+}
+
+// TestNoRequestFdMatchesBPF pins the "socket used outside any request" value
+// the agent reports to k_nodejs_no_request_fd: a mismatch would make the BPF
+// parent lookup read it as a real request fd.
+func TestNoRequestFdMatchesBPF(t *testing.T) {
+	header, err := os.ReadFile(filepath.Join("..", "..", "..", "bpf", "maps", "nodejs_fd_map.h"))
+	require.NoError(t, err)
+
+	bpfValue := regexp.MustCompile(`k_nodejs_no_request_fd = (\d+)`).FindStringSubmatch(string(header))
+	require.Len(t, bpfValue, 2, "k_nodejs_no_request_fd not found in nodejs_fd_map.h")
+
+	jsValue := regexp.MustCompile(`const noRequestFd = (\d+);`).FindStringSubmatch(_extractorCode)
+	require.Len(t, jsValue, 2, "noRequestFd not found in fdextractor.js")
+
+	require.Equal(t, bpfValue[1], jsValue[1])
+	require.Len(t, jsValue[1], 4, "the fd is sent as 4 digits")
+}
+
+// TestAgentRequestScope runs the agent in node: a call made after its request's
+// response is reported as outside any request (fd 9999) instead of being
+// credited to the incoming connection, which may already carry the next request.
+func TestAgentRequestScope(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not found in PATH")
+	}
+
+	dir := t.TempDir()
+	agent := strings.Replace(_extractorCode, tracesEnabledPlaceholder, tracesEnabledOn, 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agent.js"), []byte(agent), 0o600))
+	harness, err := os.ReadFile(filepath.Join("testdata", "request_scope.js"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.js"), harness, 0o600))
+
+	cmd := exec.Command("node", "test.js")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	reports := map[string]string{}
+	phase := ""
+	for _, line := range strings.Fields(string(out)) {
+		if strings.HasPrefix(line, "--") {
+			phase = strings.TrimPrefix(line, "--")
+			continue
+		}
+		if phase != "" && reports[phase] == "" {
+			reports[phase] = line
+		}
+	}
+
+	jsValue := regexp.MustCompile(`const noRequestFd = (\d+);`).FindStringSubmatch(_extractorCode)
+	require.Len(t, jsValue, 2, "noRequestFd not found in fdextractor.js")
+	noRequest := jsValue[1]
+	require.Contains(t, reports, "inside")
+	assert.False(t, strings.HasPrefix(reports["inside"], noRequest), "a call inside a request names it: %v", reports)
+	require.Contains(t, reports, "after-response")
+	assert.True(t, strings.HasPrefix(reports["after-response"], noRequest), "a call after the response names no request: %v", reports)
 }

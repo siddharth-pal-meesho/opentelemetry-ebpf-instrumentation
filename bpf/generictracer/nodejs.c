@@ -10,6 +10,7 @@
 
 #include <common/common.h>
 #include <common/event_defs.h>
+#include <common/fd_socket.h>
 #include <common/preempt_guard.h>
 #include <common/ringbuf.h>
 #include <common/scratch_mem.h>
@@ -22,6 +23,7 @@
 
 #include <logger/bpf_dbg.h>
 
+#include <maps/fd_map.h>
 #include <maps/fd_to_connection.h>
 #include <maps/node_manual_ctx_shadow.h>
 #include <maps/nodejs_fd_map.h>
@@ -152,6 +154,9 @@ static __always_inline const tp_info_pid_t *nodejs_server_trace_for_fd(const u64
                                                                        const u32 fd) {
     const fd_key fkey = {.pid_tgid = pid_tgid, .fd = (s32)fd};
     const connection_info_t *conn = bpf_map_lookup_elem(&fd_to_connection, &fkey);
+    if (!conn) {
+        conn = connection_for_current_fd((s32)fd);
+    }
     if (!conn) {
         return 0;
     }
@@ -652,6 +657,13 @@ static __always_inline int handle_fd_correlation(char *buf, const u64 pid_tgid) 
     const u64 key = (pid_tgid << 32) | fd2;
 
     bpf_map_update_elem(&nodejs_fd_map, &key, &fd1, BPF_ANY);
+
+    // The report is applied through the client connection's fd, which OBI only
+    // learns at connect(): record it for a socket opened before OBI attached.
+    connection_info_t *client_conn = current_fd_connection((s32)fd2);
+    if (client_conn) {
+        store_connect_fd_info(pid_from_pid_tgid(pid_tgid), (int)fd2, client_conn);
+    }
 
     return 0;
 }

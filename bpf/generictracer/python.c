@@ -140,6 +140,18 @@ int GUARDED_PROG(obi_uprobe_task_step_ret, struct pt_regs *, ctx) {
     return 0;
 }
 
+// ContextVar.set() inside Context.run() gives the context new vars. Keep a
+// binding that was valid when the run started (e.g. anyio sets a var in the copy
+// it hands to a worker thread before the worker runs it).
+static __always_inline void refresh_context_binding_vars(u64 pid_tgid, u64 context) {
+    const python_addr_key_t context_key = python_addr_key(pid_tgid, context);
+    python_context_task_t *mapping =
+        (python_context_task_t *)bpf_map_lookup_elem(&python_context_task, &context_key);
+    if (mapping) {
+        mapping->vars = read_python_context_vars(context);
+    }
+}
+
 SEC("uprobe/libpython3.:context_run")
 int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
     const u64 id = bpf_get_current_pid_tgid();
@@ -165,6 +177,7 @@ int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
         thread_state->start_monotime_ns = bpf_ktime_get_ns();
     }
     thread_state->current_context = context;
+    thread_state->current_context_bound = 0;
 
     // asyncio.to_thread worker has no current_task; look up which task copied this context.
     // The ctx_vars check rejects stale bindings left by a freed context whose
@@ -173,6 +186,7 @@ int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
     const python_task_resolution_t resolution =
         resolve_python_task_from_context(id, context, &task_ref);
     if (resolution == PYTHON_TASK_RESOLVED) {
+        thread_state->current_context_bound = 1;
         refresh_obi_ctx_for_task(id, &task_ref);
     } else if (thread_state->current_task == k_python_state_none) {
         // Worker thread (no current_task) reusing entry from a previous job:
@@ -198,7 +212,11 @@ int GUARDED_PROG(obi_uretprobe_context_run, struct pt_regs *, ctx) {
         return 0;
     }
 
+    if (thread_state->current_context && thread_state->current_context_bound) {
+        refresh_context_binding_vars(id, thread_state->current_context);
+    }
     thread_state->current_context = k_python_state_none;
+    thread_state->current_context_bound = 0;
     thread_state->start_monotime_ns = bpf_ktime_get_ns();
     // Only worker threads have no current_task here; on the event-loop thread
     // task_step_ret owns obi_ctx cleanup so we leave it alone
@@ -283,6 +301,36 @@ int GUARDED_PROG(obi_uprobe_copy_context, struct pt_regs *, ctx) {
     const python_addr_key_t context_key = python_addr_key(id, context);
     bpf_map_delete_elem(&python_context_task, &context_key);
     return 0;
+}
+
+// Remember the request the new task is created under: its parent's, or else the
+// latest one on its connection (a task created right after the response, e.g.
+// fire-and-forget, still belongs to it). A connection accepted after that request
+// does not inherit it: accept() clears the connection's entry.
+static __always_inline void remember_task_request(const u64 pid_tgid,
+                                                  const python_addr_key_t *task_key,
+                                                  const u64 generation,
+                                                  const python_task_ref_t *parent,
+                                                  const connection_info_part_t *conn) {
+    python_task_request_t *req = python_task_request_scratch_mem();
+    if (!req) {
+        return;
+    }
+
+    const python_task_request_t *parent_req = python_task_request_of(pid_tgid, parent);
+    if (parent_req) {
+        req->server = parent_req->server;
+    } else {
+        const tp_info_pid_t *server =
+            conn->port ? bpf_map_lookup_elem(&server_traces_aux, conn) : NULL;
+        if (!server || !server->valid) {
+            return;
+        }
+        req->server = *server;
+    }
+
+    req->generation = generation;
+    bpf_map_update_elem(&python_task_request, task_key, req, BPF_ANY);
 }
 
 SEC("uprobe/_asyncio.so:_asyncio_Task___init__")
@@ -394,7 +442,11 @@ int GUARDED_PROG(obi_uprobe_task_init, struct pt_regs *, ctx) {
     const long err = bpf_map_update_elem(&python_task_state, &child_task_key, &task_state, BPF_ANY);
     if (err) {
         bpf_dbg_printk("python task store failed task=%llx err=%ld", child_task, err);
+        return 0;
     }
+
+    remember_task_request(
+        id, &child_task_key, generation, parent_state_found ? &parent_ref : NULL, &task_state.conn);
 
     return 0;
 }
