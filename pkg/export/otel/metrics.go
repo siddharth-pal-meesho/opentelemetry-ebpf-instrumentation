@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/export/otel/otelcfg"
 	"go.opentelemetry.io/obi/pkg/export/otel/perapp"
 	"go.opentelemetry.io/obi/pkg/internal/shutdown"
+	"go.opentelemetry.io/obi/pkg/kube"
 	"go.opentelemetry.io/obi/pkg/metadata"
 	"go.opentelemetry.io/obi/pkg/pipe/global"
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
@@ -63,11 +64,16 @@ var MetricTypes = []string{
 // MetricsReporter implements the graph node that receives request.Span
 // instances and forwards them as OTEL metrics.
 type MetricsReporter struct {
-	ctx              context.Context
-	evictions        sync.WaitGroup
-	cfg              *otelcfg.MetricsConfig
-	jointMetricsCfg  *perapp.GlobalMetricsConfig
-	nodeMeta         metadata.NodeMeta
+	ctx             context.Context
+	evictions       sync.WaitGroup
+	cfg             *otelcfg.MetricsConfig
+	jointMetricsCfg *perapp.GlobalMetricsConfig
+	nodeMeta        metadata.NodeMeta
+	k8sInformer     *kube.MetadataProvider
+	apiDepPlace     struct {
+		once   sync.Once
+		placer *apiDepPlacer
+	}
 	attributes       *attributes.AttrSelector
 	exporter         sdkmetric.Exporter
 	reporters        otelcfg.ReporterPool[*svc.Attrs, *Metrics]
@@ -154,6 +160,8 @@ type Metrics struct {
 	spanMetricsCallsTotal        *Expirer[*request.Span, instrument.Int64Counter, int64]
 	spanMetricsRequestSizeTotal  *Expirer[*request.Span, instrument.Float64Counter, float64]
 	spanMetricsResponseSizeTotal *Expirer[*request.Span, instrument.Float64Counter, float64]
+	// api dependency (Meesho fork P5): entry API -> downstream API join
+	apiDep *apiDepTracker
 	// cuda/gpu
 	gpuKernelCallsTotal            *Expirer[*request.Span, instrument.Int64Counter, int64]
 	gpuGraphCallsTotal             *Expirer[*request.Span, instrument.Int64Counter, int64]
@@ -252,6 +260,7 @@ func newMetricsReporter(
 		targetMetrics:       map[svc.UID]*TargetMetrics{},
 		attributes:          attribProvider,
 		nodeMeta:            ctxInfo.NodeMeta,
+		k8sInformer:         ctxInfo.K8sInformer,
 		input:               input.Subscribe(msg.SubscriberName("otelMetrics.InputSpans")),
 		processEvents:       processEventCh.Subscribe(msg.SubscriberName("otelMetrics.ProcessEvents")),
 		userAttribSelection: selectorCfg.SelectionCfg,
@@ -866,6 +875,50 @@ func (mr *MetricsReporter) setupSpanMeters(m *Metrics, meter instrument.Meter) e
 	return nil
 }
 
+// setupAPIDependencyMeter wires the Meesho fork P5 entry->downstream API
+// counter (feature application_api_dependency).
+func (mr *MetricsReporter) setupAPIDependencyMeter(m *Metrics, meter instrument.Meter) error {
+	if !mr.jointMetricsCfg.Features.APIDependency() {
+		return nil
+	}
+	counter, err := meter.Int64Counter(APIDependencyTotal)
+	if err != nil {
+		return fmt.Errorf("creating api dependency counter: %w", err)
+	}
+	overflow, err := meter.Int64Counter(APIDependencyOverflow)
+	if err != nil {
+		return fmt.Errorf("creating api dependency overflow counter: %w", err)
+	}
+	entries, err := meter.Int64Counter(APIDependencyEntry)
+	if err != nil {
+		return fmt.Errorf("creating api dependency entry counter: %w", err)
+	}
+	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow, entries, mr.apiDepPlacer())
+	m.apiDep.startSweeper()
+	return nil
+}
+
+// apiDepPlacer is shared by every service instance: it reads the cluster-wide
+// Kubernetes store, when there is one.
+func (mr *MetricsReporter) apiDepPlacer() *apiDepPlacer {
+	mr.apiDepPlace.once.Do(func() {
+		var store *kube.Store
+		if mr.k8sInformer != nil && mr.k8sInformer.IsKubeEnabled() {
+			s, err := mr.k8sInformer.Get(mr.ctx)
+			if err != nil {
+				mr.log.Warn("api_dependency: no Kubernetes store, peers are not placed", "error", err)
+			} else {
+				store = s
+			}
+		}
+		mr.apiDepPlace.placer = newAPIDepPlacer(store)
+		mr.log.Info("api_dependency: peer placement", "kubernetes_store", store != nil,
+			"cluster_cidrs", len(mr.apiDepPlace.placer.cidrs))
+	})
+
+	return mr.apiDepPlace.placer
+}
+
 func (mr *MetricsReporter) newMetricsInstance(service *svc.Attrs) Metrics {
 	mlog := mlog()
 	var resourceAttributes []attribute.KeyValue
@@ -932,6 +985,10 @@ func (mr *MetricsReporter) setupMetricExpirers(m *Metrics, meter instrument.Mete
 	}
 
 	if err := mr.setupSpanSizeMeters(m, meter); err != nil {
+		return err
+	}
+
+	if err := mr.setupAPIDependencyMeter(m, meter); err != nil {
 		return err
 	}
 
@@ -1465,6 +1522,12 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 			smst, attr := r.spanMetricsResponseSizeTotal.ForRecord(span, extraAttrs...)
 			smst.Add(ctx, float64(span.ResponseBodyLength()), instrument.WithAttributeSet(attr))
 		}
+	}
+
+	// Meesho fork P5: join this instance's egress calls to their entry span
+	// (buffered per trace; entry span always completes last).
+	if r.apiDep != nil && span.Service.Features.APIDependency() && !span.IsDNSSpan() {
+		r.apiDep.Span(span)
 	}
 }
 

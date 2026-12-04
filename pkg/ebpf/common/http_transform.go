@@ -87,6 +87,7 @@ func httpInfoToSpanLegacy(info *HTTPInfo) request.Span {
 		TraceID:           info.Tp.TraceId,
 		SpanID:            info.Tp.SpanId,
 		ParentSpanID:      info.Tp.ParentId,
+		AliasTraceID:      info.AliasTraceId,
 		ParentConditional: info.ParentStatus == parentStatusConditional,
 		TraceFlags:        info.Tp.Flags,
 		Pid: request.PidInfo{
@@ -198,6 +199,7 @@ func httpRequestResponseToSpan(parseCtx *EBPFParseContext, event *BPFHTTPInfo, r
 		TraceID:           event.Tp.TraceId,
 		SpanID:            event.Tp.SpanId,
 		ParentSpanID:      event.Tp.ParentId,
+		AliasTraceID:      event.AliasTraceId,
 		ParentConditional: event.ParentStatus == parentStatusConditional,
 		TraceFlags:        event.Tp.Flags,
 		Pid: request.PidInfo{

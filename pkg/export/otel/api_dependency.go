@@ -1,0 +1,705 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Meesho fork patch P5: api_dependency_total — per-request join of a service
+// instance's egress CLIENT spans to their entry (SERVER/CONSUMER) span,
+// aggregated at the edge into a bounded counter:
+//
+//	api_dependency_total{entry_api, entry_host, dst_api, server_address, parented, join}
+//
+// Every counter carries service.instance.id (service_instance_id after
+// remote-write) and epoch: each pod of a service, in each life of its
+// counters, owns its own cumulative series. The hub vmagent sums both away. Both
+// counters also carry the zone and region of the emitting instance, and
+// api_dependency_entry_total the caller's cluster, zone and workload
+// (api_dependency_place.go).
+//
+// A call is attributed to the entry span that caused it, in this order:
+//
+//  1. span: the call's parent span id is an entry span's id (exact; Go
+//     uprobes and same-thread calls carry it).
+//  2. trace: every entry span seen for the call's trace has the same API, so
+//     there is nothing to choose (the usual case: one request per trace per
+//     service instance).
+//  3. window: the trace hit this instance with different APIs (a self-call, a
+//     parallel fan-out into one pod); the call goes to the innermost entry
+//     whose time window contains it.
+//  4. ambiguous: entries with different APIs both contain the call and are not
+//     nested. Counted with entry_api="AMBIGUOUS", never guessed.
+//
+// A call with an exact parent is counted at once. Any other call waits a short
+// settle period after its own arrival and after its trace's latest entry, so
+// that a sibling entry also holding it is known before the window choice. A
+// call no entry contains (fire-and-forget after the response, or an entry
+// still open) waits longer before it is attributed by trace alone. A sibling
+// that ends more than the settle period after another can still be missed.
+//
+// Calls whose trace never shows an entry (background jobs, eviction) are
+// dropped — the service-graph metric still covers them at service level.
+//
+// Bounds (cannot regress into a leak):
+//   - traces per service instance: capped FIFO (evict oldest)
+//   - calls and entries per trace: capped (drop excess)
+//   - distinct (entry_api, entry_host, dst_api) per instance, and distinct
+//     (entry_api, entry_host) for api_dependency_entry_total: capped (excess
+//     increments api_dependency_overflow_total instead)
+package otel
+
+import (
+	"context"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	trace2 "go.opentelemetry.io/otel/trace"
+
+	instrument "go.opentelemetry.io/obi/pkg/export/otel/metric/api/metric"
+
+	"go.opentelemetry.io/obi/pkg/appolly/app/request"
+	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
+)
+
+const (
+	// APIDependencyTotal counts entry-API -> downstream-API calls.
+	APIDependencyTotal = "api_dependency_total"
+	// APIDependencyOverflow counts drops from the cardinality/pair cap.
+	APIDependencyOverflow = "api_dependency_overflow_total"
+	// APIDependencyEntry counts every entry span by API and the host it was
+	// sent to, including APIs that call nothing: callers' (server_address,
+	// dst_api) resolve to the service that serves (entry_host, entry_api).
+	APIDependencyEntry = "api_dependency_entry_total"
+
+	apiDepMaxTraces          = 16384 // traces remembered per service instance
+	apiDepMaxCallsPerTrace   = 64    // buffered egress calls per trace
+	apiDepMaxEntriesPerTrace = 16    // entry spans remembered per trace
+	apiDepMaxLinksPerTrace   = 32    // internal spans remembered per trace
+	apiDepMaxLinkDepth       = 8     // internal spans followed up to an entry
+	apiDepMaxPairs           = 2048  // distinct label pairs per instance
+	apiDepMaxEntryKeys       = 8192  // distinct entry label sets per instance (callers multiply them)
+
+	// apiDepSettle lets entry spans delivered slightly out of order arrive
+	// before a call without an exact parent is attributed.
+	apiDepSettle = 2 * time.Second
+	// apiDepMaxWait bounds how long a call no entry contains waits for one.
+	apiDepMaxWait = 30 * time.Second
+	// apiDepSweepInterval is how often waiting calls are attributed.
+	apiDepSweepInterval = time.Second
+
+	apiDepAmbiguous = "AMBIGUOUS"
+
+	// apiDepEpochLabel names one life of a tracker's counters. A restarted
+	// Beyla, or a restarted app process in the same pod, starts counters from
+	// zero under the same labels; when the first export after the restart
+	// already exceeds the last one before it (an idle service), the reset is
+	// invisible and the traffic is lost. A per-tracker epoch makes the new
+	// counters new series instead. Like service_instance_id it only lives in
+	// transit: the hub vmagent sums it away.
+	apiDepEpochLabel = "epoch"
+
+	joinSpan      = "span"
+	joinTrace     = "trace"
+	joinWindow    = "window"
+	joinAmbiguous = "ambiguous"
+)
+
+type apiDepCall struct {
+	parentID   trace2.SpanID
+	start, end int64
+	arrived    time.Time
+	dstAPI     string
+	serverAddr string
+	// server is where serverAddr runs when it is an IP, not a host name
+	server   apiDepPlace
+	parented bool
+}
+
+// apiDepEntry is an entry span remembered for its trace. viaAlias marks an
+// entry stored under the app-echoed alias id rather than the span's own id.
+type apiDepEntry struct {
+	spanID     trace2.SpanID
+	start, end int64
+	api        string
+	host       string
+	viaAlias   bool
+	// client is where the request came from
+	client apiDepPlace
+}
+
+// apiDepEntryKey is one api_dependency_entry_total label set.
+type apiDepEntryKey struct {
+	api, host string
+	client    apiDepPlace
+}
+
+func (e *apiDepEntry) contains(c *apiDepCall) bool {
+	return c.start >= e.start && c.end <= e.end
+}
+
+type apiDepTrace struct {
+	calls   []apiDepCall
+	entries []apiDepEntry
+	// links maps an internal span (e.g. one the app's OTel SDK started) to its
+	// parent, so a call made inside it is credited to the request above it
+	links map[trace2.SpanID]trace2.SpanID
+	// lastEntry is when the trace's latest entry arrived: a sibling entry
+	// that also holds a call may arrive shortly after.
+	lastEntry time.Time
+}
+
+type apiDepRecord struct {
+	entry apiDepEntry
+	call  apiDepCall
+	join  string
+}
+
+// apiDepTracker is owned by one per-service-instance Metrics set. Spans arrive
+// from the metrics record path; the sweeper attributes waiting calls.
+type apiDepTracker struct {
+	mu      sync.Mutex
+	ctx     context.Context
+	counter instrument.Int64Counter
+	overfl  instrument.Int64Counter
+	entries instrument.Int64Counter
+	now     func() time.Time
+
+	traces map[trace2.TraceID]*apiDepTrace
+	fifo   []trace2.TraceID // insertion order for capped eviction
+	// waiting holds the traces that have calls not yet attributed.
+	waiting map[trace2.TraceID]struct{}
+	pairs   map[[3]string]struct{}
+	hosts   map[apiDepEntryKey]struct{}
+
+	// cluster is the k8s cluster name, captured once from the first span's
+	// service metadata and emitted as a datapoint attribute so it survives
+	// Prometheus remote-write (resource attributes do not).
+	cluster string
+	// instance is the service instance (pod) the counters belong to, also a
+	// datapoint attribute: without it, the pods of one service write the
+	// same series and their cumulative values overwrite each other.
+	instance string
+
+	// placer resolves peer IPs; local is this instance's own place, learned
+	// from the first span whose local IP it resolves.
+	placer *apiDepPlacer
+	local  apiDepPlace
+	// loggedLocal makes the first local lookup visible in the logs
+	loggedLocal bool
+	// epoch tells these counters from earlier ones with the same labels
+	epoch string
+}
+
+func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter, placer *apiDepPlacer) *apiDepTracker {
+	return &apiDepTracker{
+		ctx:     ctx,
+		counter: counter,
+		overfl:  overflow,
+		entries: entries,
+		now:     time.Now,
+		traces:  map[trace2.TraceID]*apiDepTrace{},
+		waiting: map[trace2.TraceID]struct{}{},
+		pairs:   map[[3]string]struct{}{},
+		hosts:   map[apiDepEntryKey]struct{}{},
+		placer:  placer,
+		epoch:   strconv.FormatInt(time.Now().UnixNano(), 36),
+	}
+}
+
+// startSweeper attributes waiting calls periodically until the context ends.
+func (a *apiDepTracker) startSweeper() {
+	go func() {
+		ticker := time.NewTicker(apiDepSweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-ticker.C:
+				a.sweep(a.now())
+			}
+		}
+	}()
+}
+
+// Span feeds every span of the service instance through the tracker.
+func (a *apiDepTracker) Span(span *request.Span) {
+	if a == nil {
+		return
+	}
+	if !span.TraceID.IsValid() {
+		return
+	}
+	a.mu.Lock()
+	if a.cluster == "" {
+		a.cluster = span.Service.Metadata[attr.K8sClusterName]
+	}
+	if a.instance == "" {
+		a.instance = span.Service.UID.Instance
+	}
+	cluster, local := a.cluster, a.local
+	a.mu.Unlock()
+
+	// Kubernetes store lookups happen outside the tracker lock.
+	if local.zone == "" {
+		local = a.learnLocal(span, cluster)
+	}
+	peer := a.peerPlace(span, cluster)
+
+	a.mu.Lock()
+	var records []apiDepRecord
+	var entry *apiDepEntry
+	switch {
+	case span.IsClientSpan():
+		records = a.addEgressLocked(span, peer)
+	case isEntrySpan(span):
+		records, entry = a.addEntryLocked(span, peer)
+	default:
+		records = a.addLinkLocked(span)
+	}
+	a.mu.Unlock()
+
+	if entry != nil {
+		a.recordEntry(entry, cluster, local)
+	}
+	a.record(records, cluster, local)
+}
+
+// isEntrySpan says whether a span is a request into the service (server) or a
+// message it consumes. Internal spans, such as those an app's OTel SDK starts,
+// are not entries: they only link calls to the request above them.
+func isEntrySpan(span *request.Span) bool {
+	switch span.ServiceGraphKind() {
+	case "SPAN_KIND_SERVER", "SPAN_KIND_CONSUMER":
+		return true
+	}
+	return false
+}
+
+// learnLocal finds this instance's zone from its own IP: the server span's
+// local address, or the client span's source address.
+func (a *apiDepTracker) learnLocal(span *request.Span, cluster string) apiDepPlace {
+	ip := span.Host
+	if span.IsClientSpan() {
+		ip = span.Peer
+	}
+	local := a.placer.place(ip, cluster)
+
+	a.mu.Lock()
+	first := !a.loggedLocal
+	a.loggedLocal = true
+	a.mu.Unlock()
+	if first {
+		slog.Info("api_dependency: instance placement", "service", span.Service.UID.Name,
+			"local_ip", ip, "zone", local.zone, "workload", local.workload)
+	}
+	if local.zone == "" {
+		return local
+	}
+
+	a.mu.Lock()
+	a.local = local
+	a.mu.Unlock()
+
+	return local
+}
+
+// peerPlace is where the other end of the span runs: the caller of an entry
+// span, or the server of a call that dialed an IP. Calls to host names are
+// placed by the flow-builder through the callee's own counters.
+func (a *apiDepTracker) peerPlace(span *request.Span, cluster string) apiDepPlace {
+	if !span.IsClientSpan() {
+		return a.placer.place(span.Peer, cluster)
+	}
+	addr := request.HTTPClientServerAddr(span)
+	if !isIPAddress(addr) {
+		return apiDepPlace{}
+	}
+
+	return a.placer.place(addr, cluster)
+}
+
+func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace) []apiDepRecord {
+	call := apiDepCall{
+		parentID:   span.ParentSpanID,
+		start:      span.RequestStart,
+		end:        span.End,
+		arrived:    a.now(),
+		dstAPI:     span.TraceName(),
+		serverAddr: request.HTTPClientServerAddr(span),
+		server:     server,
+		parented:   span.ParentSpanID.IsValid(),
+	}
+	t := a.traceLocked(span.TraceID)
+	if e := t.entryFor(call.parentID); e != nil {
+		return []apiDepRecord{{entry: *e, call: call, join: joinSpan}}
+	}
+	if len(t.calls) < apiDepMaxCallsPerTrace {
+		t.calls = append(t.calls, call)
+		a.waiting[span.TraceID] = struct{}{}
+	}
+	return nil
+}
+
+func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace) ([]apiDepRecord, *apiDepEntry) {
+	entry := apiDepEntry{
+		spanID: span.SpanID,
+		start:  span.RequestStart,
+		end:    span.End,
+		api:    span.TraceName(),
+		host:   entryHost(span),
+		client: client,
+	}
+	records := a.rememberEntryLocked(span.TraceID, entry)
+	// Alias patch: the app echoed its own trace id for this request, so its
+	// egress calls may carry either id — remember the entry under both.
+	if span.AliasTraceID.IsValid() && span.AliasTraceID != span.TraceID {
+		alias := entry
+		alias.viaAlias = true
+		records = append(records, a.rememberEntryLocked(span.AliasTraceID, alias)...)
+	}
+	return records, &entry
+}
+
+// rememberEntryLocked stores the entry for its trace and attributes the calls
+// that name it as their parent. The rest wait for the sweeper.
+func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry apiDepEntry) []apiDepRecord {
+	t := a.traceLocked(id)
+	if len(t.entries) < apiDepMaxEntriesPerTrace {
+		t.entries = append(t.entries, entry)
+	}
+	t.lastEntry = a.now()
+
+	if entry.viaAlias {
+		return nil
+	}
+	return t.takeCallsUnder(entry.spanID)
+}
+
+// takeCallsUnder attributes the waiting calls whose parent is the span, or an
+// internal span below it, to that span's entry
+func (t *apiDepTrace) takeCallsUnder(span trace2.SpanID) []apiDepRecord {
+	var records []apiDepRecord
+	kept := t.calls[:0]
+	for _, c := range t.calls {
+		if e := t.entryFor(c.parentID); c.parentID.IsValid() && e != nil && e.spanID == span {
+			records = append(records, apiDepRecord{entry: *e, call: c, join: joinSpan})
+			continue
+		}
+		kept = append(kept, c)
+	}
+	t.calls = kept
+	return records
+}
+
+// addLinkLocked remembers an internal span under its parent; calls already
+// waiting under it may now reach their entry
+func (a *apiDepTracker) addLinkLocked(span *request.Span) []apiDepRecord {
+	if !span.ParentSpanID.IsValid() {
+		return nil
+	}
+	t := a.traceLocked(span.TraceID)
+	if t.links == nil {
+		t.links = map[trace2.SpanID]trace2.SpanID{}
+	}
+	if len(t.links) >= apiDepMaxLinksPerTrace {
+		return nil
+	}
+	t.links[span.SpanID] = span.ParentSpanID
+	e := t.entryFor(span.SpanID)
+	if e == nil {
+		return nil
+	}
+	return t.takeCallsUnder(e.spanID)
+}
+
+// traceLocked returns the trace's state, creating it (and evicting the oldest
+// trace beyond the cap) when it is new.
+func (a *apiDepTracker) traceLocked(id trace2.TraceID) *apiDepTrace {
+	if t := a.traces[id]; t != nil {
+		return t
+	}
+	if len(a.fifo) >= apiDepMaxTraces {
+		oldest := a.fifo[0]
+		a.fifo = a.fifo[1:]
+		delete(a.traces, oldest)
+		delete(a.waiting, oldest)
+	}
+	t := &apiDepTrace{}
+	a.traces[id] = t
+	a.fifo = append(a.fifo, id)
+	return t
+}
+
+// sweep attributes every waiting call whose wait is over.
+func (a *apiDepTracker) sweep(now time.Time) {
+	a.mu.Lock()
+	var records []apiDepRecord
+	for id := range a.waiting {
+		t := a.traces[id]
+		if t == nil {
+			delete(a.waiting, id)
+			continue
+		}
+		kept := t.calls[:0]
+		for _, c := range t.calls {
+			rec, done := attributeWaiting(t, c, now)
+			if rec != nil {
+				records = append(records, *rec)
+			}
+			if !done {
+				kept = append(kept, c)
+			}
+		}
+		t.calls = kept
+		if len(t.calls) == 0 {
+			delete(a.waiting, id)
+		}
+	}
+	cluster, local := a.cluster, a.local
+	a.mu.Unlock()
+
+	a.record(records, cluster, local)
+}
+
+// attributeWaiting decides the entry of a waiting call. done reports whether
+// the call leaves the waiting list (attributed, counted as ambiguous, or
+// dropped). Before choosing by window, the call and the trace's latest entry
+// must both be settle-old: a sibling entry that also holds the call, or the
+// entry the call names as parent, may still be on its way. A parent no entry
+// carries may also be a span id from another process (a foreign wire id).
+func attributeWaiting(t *apiDepTrace, c apiDepCall, now time.Time) (rec *apiDepRecord, done bool) {
+	entries := t.entries
+	if e := t.entryFor(c.parentID); e != nil {
+		return &apiDepRecord{entry: *e, call: c, join: joinSpan}, true
+	}
+	waited := now.Sub(c.arrived)
+	if waited < apiDepSettle || now.Sub(t.lastEntry) < apiDepSettle {
+		return nil, false
+	}
+	if rec := placeByWindow(entries, c); rec != nil {
+		return rec, true
+	}
+	// No entry holds the call yet: one may still be open. Past the wait,
+	// attribute it only when the trace leaves nothing to choose.
+	if waited < apiDepMaxWait {
+		return nil, false
+	}
+	if len(entries) == 0 {
+		return nil, true
+	}
+	if sameAPI(entries) {
+		return &apiDepRecord{entry: entries[0], call: c, join: joinTrace}, true
+	}
+	return ambiguousRecord(c), true
+}
+
+// placeByWindow attributes a call to the innermost known entry whose window
+// contains it. Nil means no known entry contains the call.
+func placeByWindow(entries []apiDepEntry, c apiDepCall) *apiDepRecord {
+	var containing []*apiDepEntry
+	for i := range entries {
+		if entries[i].contains(&c) {
+			containing = append(containing, &entries[i])
+		}
+	}
+	if len(containing) == 0 {
+		return nil
+	}
+	join := joinWindow
+	if sameAPI(entries) {
+		join = joinTrace
+	}
+	if e := innermost(containing); e != nil {
+		return &apiDepRecord{entry: *e, call: c, join: join}
+	}
+	return ambiguousRecord(c)
+}
+
+// innermost returns the entry that every other candidate contains, or one of
+// several candidates sharing a single API. Nil means the candidates disagree.
+func innermost(candidates []*apiDepEntry) *apiDepEntry {
+	smallest := candidates[0]
+	for _, e := range candidates[1:] {
+		if e.end-e.start < smallest.end-smallest.start {
+			smallest = e
+		}
+	}
+	nested := true
+	for _, e := range candidates {
+		if e.start > smallest.start || e.end < smallest.end {
+			nested = false
+			break
+		}
+	}
+	if nested {
+		return smallest
+	}
+	for _, e := range candidates {
+		if e.api != smallest.api {
+			return nil
+		}
+	}
+	return smallest
+}
+
+func sameAPI(entries []apiDepEntry) bool {
+	for i := 1; i < len(entries); i++ {
+		if entries[i].api != entries[0].api {
+			return false
+		}
+	}
+	return true
+}
+
+// entryFor is the entry span a call with this parent belongs to, following
+// internal spans up to it
+func (t *apiDepTrace) entryFor(parent trace2.SpanID) *apiDepEntry {
+	for range apiDepMaxLinkDepth {
+		if e := entryBySpan(t.entries, parent); e != nil {
+			return e
+		}
+		next, ok := t.links[parent]
+		if !ok {
+			return nil
+		}
+		parent = next
+	}
+	return nil
+}
+
+func entryBySpan(entries []apiDepEntry, parent trace2.SpanID) *apiDepEntry {
+	if !parent.IsValid() {
+		return nil
+	}
+	for i := range entries {
+		if entries[i].spanID == parent && !entries[i].viaAlias {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func ambiguousRecord(c apiDepCall) *apiDepRecord {
+	return &apiDepRecord{entry: apiDepEntry{api: apiDepAmbiguous}, call: c, join: joinAmbiguous}
+}
+
+// entryHost is the host the request was sent to: the HTTP/2 :authority, or the
+// HTTP/1 Host header, without the port. Callers' server_address names the same
+// host, which stitches services together.
+func entryHost(span *request.Span) string {
+	if span.RequestAuthority != "" {
+		return request.HostWithoutPort(span.RequestAuthority)
+	}
+	return request.HostWithoutPort(request.HostFromSchemeHost(span))
+}
+
+// recordEntry counts one entry span by API, the host it was sent to and
+// where the caller runs.
+func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDepPlace) {
+	if a.entries == nil {
+		return
+	}
+	key := apiDepEntryKey{api: e.api, host: e.host, client: e.client}
+	a.mu.Lock()
+	instance := a.instance
+	_, known := a.hosts[key]
+	if !known {
+		if len(a.hosts) >= apiDepMaxEntryKeys {
+			a.mu.Unlock()
+			a.countOverflow(instance)
+			return
+		}
+		a.hosts[key] = struct{}{}
+	}
+	a.mu.Unlock()
+	attrs := []attribute.KeyValue{
+		attribute.String("entry_api", e.api),
+		attribute.String("entry_host", e.host),
+	}
+	if cluster != "" {
+		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+	}
+	attrs = a.appendIdentity(attrs, instance)
+	attrs = appendLocal(attrs, local)
+	attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
+	attrs = appendIfSet(attrs, "client_zone", e.client.zone)
+	attrs = appendIfSet(attrs, "client_workload", e.client.workload)
+	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+}
+
+func (a *apiDepTracker) record(records []apiDepRecord, cluster string, local apiDepPlace) {
+	for i := range records {
+		a.recordPair(&records[i], cluster, local)
+	}
+}
+
+// countOverflow counts a drop from the label-set caps, per instance like the
+// counters themselves.
+func (a *apiDepTracker) countOverflow(instance string) {
+	attrs := a.appendIdentity(nil, instance)
+	a.overfl.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+}
+
+// appendIdentity adds who owns the series: the service instance (pod) and
+// the counters' epoch. The hub vmagent sums both away before storage.
+func (a *apiDepTracker) appendIdentity(attrs []attribute.KeyValue, instance string) []attribute.KeyValue {
+	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
+	return append(attrs, attribute.String(apiDepEpochLabel, a.epoch))
+}
+
+// appendLocal adds the emitting instance's zone and region.
+func appendLocal(attrs []attribute.KeyValue, local apiDepPlace) []attribute.KeyValue {
+	attrs = appendIfSet(attrs, "zone", local.zone)
+	return appendIfSet(attrs, "region", local.region)
+}
+
+func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyValue {
+	if value == "" {
+		return attrs
+	}
+	return append(attrs, attribute.String(key, value))
+}
+
+// recordPair counts one entry -> egress call. parented says how the call was
+// tied to its entry on the wire: "w3c" (parent span on the wire), "alias"
+// (joined through the trace id the app echoed in traceresponse), or "inferred"
+// (same trace id, no parent span). join says how the entry was chosen.
+func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
+	key := [3]string{r.entry.api, r.entry.host, r.call.dstAPI}
+	a.mu.Lock()
+	instance := a.instance
+	_, known := a.pairs[key]
+	if !known {
+		if len(a.pairs) >= apiDepMaxPairs {
+			a.mu.Unlock()
+			a.countOverflow(instance)
+			return
+		}
+		a.pairs[key] = struct{}{}
+	}
+	a.mu.Unlock()
+	parented := "inferred"
+	switch {
+	case r.entry.viaAlias:
+		parented = "alias"
+	case r.call.parented:
+		parented = "w3c"
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String("entry_api", r.entry.api),
+		attribute.String("entry_host", r.entry.host),
+		attribute.String("dst_api", r.call.dstAPI),
+		attribute.String("server_address", r.call.serverAddr),
+		attribute.String("parented", parented),
+		attribute.String("join", r.join),
+	}
+	if cluster != "" {
+		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+	}
+	attrs = a.appendIdentity(attrs, instance)
+	attrs = appendLocal(attrs, local)
+	attrs = appendIfSet(attrs, "server_workload", r.call.server.workload)
+	attrs = appendIfSet(attrs, "server_zone", r.call.server.zone)
+	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+}

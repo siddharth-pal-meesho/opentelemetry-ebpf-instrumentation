@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"regexp"
 	"strconv"
@@ -64,12 +65,21 @@ type h2Connection struct {
 	protocol  Protocol
 	streams   map[uint32]*h2StreamMeta
 	completed map[uint32]struct{}
+	// last HPACK poisoning generations the kernel reported per direction
+	reqGen  uint8
+	respGen uint8
+	// event type of this connection's request blocks, learnt from blocks that
+	// open with a request pseudo-header
+	reqType      uint8
+	reqTypeKnown bool
 }
 
 type h2ResponseMeta struct {
 	status int
 	grpc   bool
 	ok     bool
+	// alias is the trace id the app echoed in a traceresponse header or trailer
+	alias trace.TraceID
 }
 
 type pendingH2Event struct {
@@ -93,6 +103,7 @@ type h2RequestMeta struct {
 	hostPort  int
 	grpc      bool
 	authority string
+	tp        wireTraceContext
 }
 
 func byteFramer(data []uint8) *http2.Framer {
@@ -126,6 +137,7 @@ func getOrInitH2ConnWithTrust(activeGRPCConnections *lru.Cache[uint64, *h2Connec
 			completed: map[uint32]struct{}{},
 		}
 		if connID != 0 && !trustedNew {
+			slog.Debug("h2 hpack reset", "reason", "connection seen mid-life", "conn", connID)
 			v.hdec.MarkUnreliable()
 			v.hdecRet.MarkUnreliable()
 		}
@@ -278,6 +290,13 @@ func hpackOpensResponse(frag []byte) bool {
 }
 
 func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool) {
+	method, path, contentType, authority, ok, isResponse, _ := readMetaFrameWithTP(parseContext, connID, fr, hf)
+	return method, path, contentType, authority, ok, isResponse
+}
+
+// readMetaFrameWithTP is readMetaFrame that also returns the traceparent the app
+// put on the wire, if the request carried one.
+func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool, wireTraceContext) {
 	h2c := getOrInitH2Conn(parseContext.h2c, connID)
 
 	ok := false
@@ -286,12 +305,17 @@ func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Fram
 	path := ""
 	contentType := ""
 	authority := ""
+	var tp wireTraceContext
 
 	if h2c == nil {
-		return method, path, contentType, authority, ok, isResponse
+		return method, path, contentType, authority, ok, isResponse, tp
 	}
 
 	h2c.hdec.SetEmitFunc(func(hf bhpack.HeaderField) {
+		if c, found := wireTraceContextField(hf, "traceparent"); found {
+			tp = c
+			return
+		}
 		switch hf.Name {
 		case ":method":
 			method = hf.Value
@@ -307,7 +331,7 @@ func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Fram
 			isResponse = true
 		case "content-type":
 			contentType = hf.Value
-			if contentType == "application/grpc" {
+			if isGRPCContentType(contentType) {
 				protocolIsGRPC(parseContext.h2c, connID)
 			}
 			ok = true
@@ -322,12 +346,12 @@ func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Fram
 	// HPACK state is per direction. Decoding a response block with the request decoder
 	// desyncs its dynamic table against the peer's, so every later index resolves wrong.
 	if hpackOpensResponse(frag) {
-		return method, path, contentType, authority, ok, true
+		return method, path, contentType, authority, ok, true, tp
 	}
 
 	for {
 		if _, err := h2c.hdec.Write(frag); err != nil {
-			return method, path, contentType, authority, ok, isResponse
+			return method, path, contentType, authority, ok, isResponse, tp
 		}
 		if hf.HeadersEnded() {
 			break
@@ -343,7 +367,7 @@ func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Fram
 		frag = cf.HeaderBlockFragment()
 	}
 
-	return method, path, contentType, authority, ok, isResponse
+	return method, path, contentType, authority, ok, isResponse, tp
 }
 
 func http2grpcStatus(status int) int {
@@ -358,17 +382,34 @@ func http2grpcStatus(status int) int {
 }
 
 func readRetMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (int, bool, bool) {
+	meta := readRetMeta(parseContext, connID, fr, hf)
+	return meta.status, meta.grpc, meta.ok
+}
+
+// readRetMeta decodes a response header block: status, protocol and the
+// traceresponse alias when the app echoed one.
+func readRetMeta(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) h2ResponseMeta {
+	status, grpc, ok, alias := readRetMetaFrameWithAlias(parseContext, connID, fr, hf)
+	return h2ResponseMeta{status: status, grpc: grpc, ok: ok, alias: alias}
+}
+
+func readRetMetaFrameWithAlias(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (int, bool, bool, trace.TraceID) {
 	h2c := getOrInitH2Conn(parseContext.h2c, connID)
 
 	ok := false
 	status := 0
 	grpc := false
+	var alias trace.TraceID
 
 	if h2c == nil {
-		return status, grpc, ok
+		return status, grpc, ok, alias
 	}
 
 	h2c.hdecRet.SetEmitFunc(func(hf bhpack.HeaderField) {
+		if c, found := wireTraceContextField(hf, "traceresponse"); found {
+			alias = c.traceID
+			return
+		}
 		// grpc requests may have :status and grpc-status. :status will be HTTP code.
 		// we prefer the grpc one if it exists, it's always later since : tagged headers
 		// end up first in the headers list.
@@ -401,7 +442,7 @@ func readRetMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.F
 	frag := hf.HeaderBlockFragment()
 	for {
 		if _, err := h2c.hdecRet.Write(frag); err != nil {
-			return status, grpc, ok
+			return status, grpc, ok, alias
 		}
 
 		if hf.HeadersEnded() {
@@ -409,22 +450,22 @@ func readRetMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.F
 		}
 		frame, err := fr.ReadFrame()
 		if err != nil {
-			return status, grpc, ok
+			return status, grpc, ok, alias
 		}
-		continuation, ok := frame.(*http2.ContinuationFrame)
-		if !ok {
-			return status, grpc, ok
+		continuation, isCont := frame.(*http2.ContinuationFrame)
+		if !isCont {
+			return status, grpc, ok, alias
 		}
 		frag = continuation.HeaderBlockFragment()
 		if continuation.HeadersEnded() {
 			if _, err := h2c.hdecRet.Write(frag); err != nil {
-				return status, grpc, ok
+				return status, grpc, ok, alias
 			}
 			break
 		}
 	}
 
-	return status, grpc, ok
+	return status, grpc, ok, alias
 }
 
 // splitAuthority parses host and, when present, port out of an :authority
@@ -554,7 +595,11 @@ func readResponseMeta(parseContext *EBPFParseContext, connID uint64, event *BPFH
 	if event.Flags == EventTypeKHTTP2ResponseHeaders && event.Len >= 0 && event.Len < int32(bLen) {
 		bLen = int(event.Len)
 	}
-	retFramer := byteFramer(truncateCapturedFrame(event.RetData[:bLen]))
+	return readResponseMetaBuf(parseContext, connID, event.RetData[:bLen], streamID)
+}
+
+func readResponseMetaBuf(parseContext *EBPFParseContext, connID uint64, buf []byte, streamID uint32) h2ResponseMeta {
+	retFramer := byteFramer(truncateCapturedFrame(buf))
 	for {
 		frame, err := retFramer.ReadFrame()
 		if err != nil {
@@ -562,15 +607,25 @@ func readResponseMeta(parseContext *EBPFParseContext, connID uint64, event *BPFH
 		}
 
 		if headers, ok := frame.(*http2.HeadersFrame); ok && (streamID == 0 || headers.StreamID == streamID) {
-			status, grpc, parsed := readRetMetaFrame(parseContext, connID, retFramer, headers)
-			return h2ResponseMeta{status: status, grpc: grpc, ok: parsed}
+			return readRetMeta(parseContext, connID, retFramer, headers)
 		}
 	}
 }
 
-//nolint:cyclop
+// http2EventToSpan builds the span of a request header capture and applies the
+// trace context the app put on the wire.
 func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (request.Span, bool, error) {
+	span, tp, ignore, err := http2EventToSpanWithTP(parseContext, pending)
+	if !ignore && err == nil {
+		applyH2WireContext(&span, tp, pending.response.alias)
+	}
+	return span, ignore, err
+}
+
+//nolint:cyclop
+func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Event) (request.Span, wireTraceContext, bool, error) {
 	event := &pending.event
+	var tp wireTraceContext
 	bLen := len(event.Data)
 	if event.Len < int32(bLen) {
 		bLen = int(event.Len)
@@ -614,10 +669,11 @@ func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (
 		}
 
 		if ff, ok := f.(*http2.HeadersFrame); ok {
-			method, path, contentType, authority, ok, isResponse := readMetaFrame(parseContext, connID, framer, ff)
+			method, path, contentType, authority, ok, isResponse, wireTP := readMetaFrameWithTP(parseContext, connID, framer, ff)
 			if isResponse {
-				return request.Span{}, true, nil // response HEADERS misread as a request start
+				return request.Span{}, tp, true, nil // response HEADERS misread as a request start
 			}
+			tp = wireTP
 			fullPath := path
 			if pos := strings.Index(path, "?"); pos >= 0 {
 				path = path[:pos]
@@ -628,11 +684,10 @@ func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (
 
 			// We read nothing of value
 			if !ok && !pending.response.ok {
-				return request.Span{}, true, nil
+				return request.Span{}, tp, true, nil
 			}
 
-			// if we don't have protocol, assume gRPC if it's not ssl. HTTP2 is almost always SSL.
-			if eventType != GRPC && (pending.response.grpc || contentType == "application/grpc" || (contentType == "" && event.Ssl == 0)) {
+			if eventType != GRPC && h2RequestIsGRPC(method, path, contentType, pending.response.grpc, event.Ssl == 0) {
 				eventType = GRPC
 				status = http2grpcStatus(status)
 			}
@@ -648,29 +703,68 @@ func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (
 				host, hostPort = splitAuthority(authority)
 			}
 
-			return http2InfoToSpan(event, method, path, fullPath, peer, host, hostPort, status, eventType, authority), false, nil
+			return http2InfoToSpan(event, method, path, fullPath, peer, host, hostPort, status, eventType, authority), tp, false, nil
 		}
 	}
 
-	return request.Span{}, true, nil // ignore if we couldn't parse it
+	return request.Span{}, tp, true, nil // ignore if we couldn't parse it
 }
 
-func markH2DecodersUnreliable(h2c *h2Connection, flags uint8) {
-	if flags&h2HpackRequestUnreliable != 0 {
+// markH2DecodersUnreliable restarts table tracking in each direction where the
+// kernel reports a gap in the header stream it has not reported before.
+func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info) {
+	if hpackGapSince(&h2c.reqGen, event.ReqHpackGen, event.HpackFlags&h2HpackRequestUnreliable != 0) {
+		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "request", "conn", event.NewConnId, "gen", event.ReqHpackGen)
 		h2c.hdec.MarkUnreliable()
 	}
-	if flags&h2HpackResponseUnreliable != 0 {
+	if hpackGapSince(&h2c.respGen, event.RespHpackGen, event.HpackFlags&h2HpackResponseUnreliable != 0) {
+		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+}
+
+// decodeOutOfOrder runs decode against throwaway decoders. A block taken outside
+// the in-order header stream must neither resolve against the tracked tables
+// nor change them; a header block that was lost outright is reported by the
+// kernel as a gap instead.
+func decodeOutOfOrder[T any](h2c *h2Connection, decode func() T) T {
+	hdec, hdecRet := h2c.hdec, h2c.hdecRet
+	h2c.hdec, h2c.hdecRet = scratchH2Decoder(), scratchH2Decoder()
+	defer func() { h2c.hdec, h2c.hdecRet = hdec, hdecRet }()
+	return decode()
+}
+
+func scratchH2Decoder() *bhpack.Decoder {
+	d := bhpack.NewDecoder(initialHeaderTableSize, nil)
+	d.MarkUnreliable()
+	return d
+}
+
+// hpackGapSince reports whether gen is a poisoning generation newer than the last
+// one seen. The kernel's poisoning is sticky, so only a new generation is a new
+// gap: restarting on every flagged event would discard the table tracking that
+// lets the decoder recover. Without a generation (no connection state in the
+// kernel) the flag alone decides.
+func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
+	if gen == 0 {
+		return flagged
+	}
+	// a late event from before the last seen generation reports no new gap
+	if gen == *last || (*last != 0 && int8(gen-*last) < 0) {
+		return false
+	}
+	*last = gen
+	return true
 }
 
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	stream := h2c.streams[streamID]
 	if stream == nil {
+		// dropping stream bookkeeping leaves the HPACK tables in sync: they only
+		// depend on every header block being decoded in order
 		if len(h2c.streams) >= maxPendingH2Streams {
+			slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
 			clear(h2c.streams)
-			h2c.hdec.MarkUnreliable()
-			h2c.hdecRet.MarkUnreliable()
 		}
 		stream = &h2StreamMeta{}
 		h2c.streams[streamID] = stream
@@ -707,21 +801,40 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	if h2c == nil {
 		return nil
 	}
-	markH2DecodersUnreliable(h2c, event.HpackFlags)
-	if !capturedHeaderBlockComplete(h2HeaderCapture(event)) {
-		switch event.Flags {
-		case EventTypeKHTTP2RequestHeaders:
-			h2c.hdec.MarkUnreliable()
-		case EventTypeKHTTP2ResponseHeaders:
-			h2c.hdecRet.MarkUnreliable()
-		}
+	markH2DecodersUnreliable(h2c, event)
+	// The fields before the cut of a truncated block still decode in order, but
+	// the insertions after it are unseen, so tracking restarts after the block.
+	truncated := !capturedHeaderBlockComplete(h2HeaderCapture(event))
+	if truncated {
+		slog.Debug("h2 hpack reset", "reason", "truncated block", "flags", event.Flags, "conn", connID, "len", event.Len)
 	}
-	stream := getOrInitH2Stream(h2c, event.StreamId)
+	var stream *h2StreamMeta
+	if _, done := h2c.completed[event.StreamId]; done {
+		// a late header block of a finished stream: decode it to keep the tables
+		// in sync, but keep nothing for a stream that will not complete again
+		stream = &h2StreamMeta{}
+	} else {
+		stream = getOrInitH2Stream(h2c, event.StreamId)
+	}
 
-	switch event.Flags {
+	flags := event.Flags
+	responseBuf := event.RetData[:]
+	if flags == EventTypeKHTTP2RequestHeaders && h2RequestCaptureIsResponse(h2c, event) {
+		// The kernel took a response block for a request (it lost the stream, e.g.
+		// at trailers). Decoding it with the request table would insert response
+		// fields there and shift every later index: route it to the response side.
+		slog.Debug("h2 response block labelled request", "conn", connID, "stream", event.StreamId)
+		flags = EventTypeKHTTP2ResponseHeaders
+		responseBuf = h2HeaderCapture(event)
+	}
+
+	switch flags {
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
-		span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: *event})
+		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event})
+		if truncated {
+			h2c.hdec.MarkUnreliable()
+		}
 		if err != nil {
 			return err
 		}
@@ -734,17 +847,55 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 				hostPort:  span.HostPort,
 				grpc:      h2SpanIsGRPC(span),
 				authority: span.RequestAuthority,
+				tp:        tp,
 			}
 			stream.requestOK = true
 		}
 	case EventTypeKHTTP2ResponseHeaders:
 		stream.responseSeen = true
-		response := readResponseMeta(parseContext, connID, event, 0)
+		response := readResponseMetaBuf(parseContext, connID, h2ResponseCapture(event, responseBuf), 0)
+		if truncated {
+			h2c.hdecRet.MarkUnreliable()
+		}
+		// the alias rides in trailers, after the block that set the status
+		if !response.alias.IsValid() {
+			response.alias = stream.response.alias
+		}
 		if response.ok {
 			stream.response = response
+		} else {
+			stream.response.alias = response.alias
 		}
 	}
 	return nil
+}
+
+// grpcMethodPath matches a gRPC method path, /package.Service/Method
+// (the package is optional).
+var grpcMethodPath = regexp.MustCompile(`^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$`)
+
+func isGRPCContentType(contentType string) bool {
+	return strings.HasPrefix(contentType, "application/grpc")
+}
+
+// h2RequestIsGRPC tells a gRPC call from a plain HTTP/2 request. A gRPC call
+// is always a POST to /package.Service/Method with content-type
+// application/grpc*, and its response carries grpc-status. Upstream OBI took
+// any plaintext request without a content-type for gRPC, but a GET never has
+// a content-type: every request a proxy such as Envoy forwards to its backends
+// over plaintext HTTP/2 came out as an unnamed "grpc" call.
+func h2RequestIsGRPC(method, path, contentType string, responseGRPC, plaintext bool) bool {
+	if responseGRPC || isGRPCContentType(contentType) {
+		return true
+	}
+	if contentType != "" {
+		return false // a non-gRPC content type
+	}
+	if method != "" && method != "POST" {
+		return false // gRPC is always POST
+	}
+	// no content type: guess only for a plaintext request shaped like a gRPC method
+	return plaintext && (path == "*" || grpcMethodPath.MatchString(path))
 }
 
 func h2SpanIsGRPC(span request.Span) bool {
@@ -761,7 +912,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	if h2c == nil {
 		return request.Span{}, true, nil
 	}
-	markH2DecodersUnreliable(h2c, event.HpackFlags)
+	markH2DecodersUnreliable(h2c, event)
 	if event.StreamId == 0 {
 		return http2EventToSpan(parseContext, &pendingH2Event{
 			event:    *event,
@@ -784,25 +935,45 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	if stream != nil && stream.responseSeen {
 		response = stream.response
 	} else {
-		h2c.hdecRet.MarkUnreliable()
-		response = readResponseMeta(parseContext, connID, event, event.StreamId)
+		response = decodeOutOfOrder(h2c, func() h2ResponseMeta {
+			return readResponseMeta(parseContext, connID, event, event.StreamId)
+		})
 	}
 
 	if stream == nil || !stream.requestSeen {
-		h2c.hdec.MarkUnreliable()
-		return http2EventToSpan(parseContext, &pendingH2Event{event: *event, response: response})
+		slog.Debug("h2 request block not seen in order", "conn", connID, "stream", event.StreamId,
+			"type", event.Type, "streamKnown", stream != nil)
+		type result struct {
+			span   request.Span
+			ignore bool
+			err    error
+		}
+		r := decodeOutOfOrder(h2c, func() result {
+			span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: *event, response: response})
+			return result{span, ignore, err}
+		})
+		return r.span, r.ignore, r.err
 	}
 	if !stream.requestOK {
+		slog.Debug("h2 request block unparsed", "conn", connID, "stream", event.StreamId,
+			"type", event.Type)
 		stream.request = h2RequestMeta{
 			path: "*",
-			grpc: response.grpc || h2c.protocol == GRPC || event.Ssl == 0,
+			// unreadable request: the response decides; only with no usable
+			// response either does plaintext still guess gRPC
+			grpc: response.grpc || h2c.protocol == GRPC || (event.Ssl == 0 && !response.ok),
 		}
 	}
 
 	cached := stream.request
 	protocol := HTTP2
 	status := response.status
-	if cached.grpc || response.grpc || h2c.protocol == GRPC {
+	// A readable request decides for itself: one HTTP/2 connection can carry
+	// gRPC calls and plain requests (a proxy multiplexes every route to a
+	// backend on one upstream connection), so a gRPC call seen earlier on the
+	// connection says nothing about this stream. The connection's protocol
+	// only fills in for an unreadable request (cached.grpc above).
+	if cached.grpc || response.grpc {
 		protocol = GRPC
 		status = http2grpcStatus(status)
 	}
@@ -821,6 +992,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	span := http2InfoToSpan(
 		event, cached.method, cached.path, cached.fullPath, peer, host, hostPort, status, protocol, cached.authority,
 	)
+	applyH2WireContext(&span, cached.tp, response.alias)
 	return span, false, nil
 }
 
@@ -1043,5 +1215,70 @@ func isHTTP2(data *largebuf.LargeBuffer, eventLen int) bool {
 		}
 	}
 
+	return false
+}
+
+// h2ResponseCapture bounds a response header capture by the event length.
+func h2ResponseCapture(event *BPFHTTP2Info, buf []byte) []byte {
+	if event.Len >= 0 && event.Len < int32(len(buf)) {
+		return buf[:event.Len]
+	}
+	return buf
+}
+
+type h2Opening int
+
+const (
+	h2OpensUnknown  h2Opening = iota
+	h2OpensRequest            // a request pseudo-header
+	h2OpensStatus             // :status, a response
+	h2OpensTrailers           // a regular header: trailers of either side
+)
+
+// h2CaptureOpening classifies the first field of a captured header block without
+// changing the decoder. Pseudo-headers must open a block, so the first field
+// tells a request from a response; a regular header opens trailers only. A
+// W3C-shaped value under a name this decoder cannot resolve is a traceresponse.
+func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
+	frame, err := byteFramer(truncateCapturedFrame(capture)).ReadFrame()
+	if err != nil {
+		return h2OpensUnknown
+	}
+	headers, ok := frame.(*http2.HeadersFrame)
+	if !ok {
+		return h2OpensUnknown
+	}
+	name, value, ok := dec.PeekFirstField(headers.HeaderBlockFragment())
+	switch {
+	case !ok:
+		return h2OpensUnknown
+	case name == ":status":
+		return h2OpensStatus
+	case strings.HasPrefix(name, ":"):
+		return h2OpensRequest
+	case name != "":
+		return h2OpensTrailers
+	}
+	if _, w3c := parseW3CValue(value); w3c {
+		return h2OpensTrailers
+	}
+	return h2OpensUnknown
+}
+
+// h2RequestCaptureIsResponse reports whether a block the kernel labelled a
+// request belongs to the response side. Response blocks open with :status.
+// Trailers open with a regular header on either side; they are the response's
+// when the kernel gave them the other side's event type, as it does when it
+// lost the stream before its trailers arrived.
+func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info) bool {
+	switch h2CaptureOpening(h2c.hdec, h2HeaderCapture(event)) {
+	case h2OpensRequest:
+		h2c.reqType, h2c.reqTypeKnown = event.Type, true
+		return false
+	case h2OpensStatus:
+		return true
+	case h2OpensTrailers:
+		return h2c.reqTypeKnown && event.Type != h2c.reqType
+	}
 	return false
 }

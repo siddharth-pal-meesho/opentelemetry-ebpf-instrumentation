@@ -737,6 +737,57 @@ static __always_inline void inherit_http1_server_traceparent(const call_protocol
     set_http1_connection_trace(args, info, TRACE_TYPE_SERVER);
 }
 
+// Meesho fork (alias patch): record the trace id the app's own
+// instrumentation echoed in a traceresponse response header. The span keeps
+// its own trace id — calls made during the request already inherited it —
+// and userspace joins the entry under both ids. No stores are rewritten.
+static __always_inline void record_traceresponse_alias(http_info_t *info,
+                                                       const unsigned char *header) {
+    const unsigned char *val = header + k_tr_name_len;
+
+    unsigned char alias[TRACE_ID_SIZE_BYTES];
+    decode_hex(alias, (unsigned char *)val + 3, TRACE_ID_CHAR_LEN);
+    if (bpf_memcmp(alias, info->tp.trace_id, TRACE_ID_SIZE_BYTES) == 0) {
+        return;
+    }
+
+    __builtin_memcpy(info->alias_trace_id, alias, sizeof(info->alias_trace_id));
+    bpf_d_printk("server records traceresponse alias");
+}
+
+// Scans a server response's first buffer for an app-echoed traceresponse
+// header (Meesho fork alias patch). bpf_loop-only: kernels without it skip.
+static __always_inline void scan_response_traceresponse(const call_protocol_args_t *args,
+                                                        http_info_t *info,
+                                                        bool use_bpf_loop) {
+    if (!g_bpf_traceresponse_enabled || !use_bpf_loop) {
+        return;
+    }
+
+    if (info->type != k_event_type_http_request) {
+        return;
+    }
+
+    if (valid_trace(info->alias_trace_id)) {
+        return;
+    }
+
+    unsigned char *buf = tp_char_buf_mem();
+    if (!buf) {
+        return;
+    }
+
+    u16 buf_len = args->bytes_len;
+    bpf_clamp_umax(buf_len, TRACE_BUF_SIZE - 1);
+    bpf_probe_read(buf, buf_len, (void *)args->u_buf);
+    buf[buf_len] = '\0';
+
+    const unsigned char *res = bpf_strstr_traceresponse_loop(buf, buf_len);
+    if (res) {
+        record_traceresponse_alias(info, res);
+    }
+}
+
 // update_http1_request_context handles the replacement of the trace context of a late
 // discovery of a traceparent in the header buffers of an incoming request.
 static __always_inline void
@@ -1204,6 +1255,9 @@ static __always_inline int __obi_protocol_http(struct pt_regs *ctx, bool use_bpf
 
         return 0;
     } else if ((args->packet_type == PACKET_TYPE_RESPONSE) && (info->status == 0)) {
+        // Meesho fork (alias patch): adopt an app-echoed traceresponse before
+        // the response handling tears the server trace stores down.
+        scan_response_traceresponse(args, info, use_bpf_loop);
         handle_http_response(
             args->small_buf, &args->pid_conn, info, args->bytes_len, args->lw_thread);
         http_send_large_buffer(ctx,
@@ -1228,6 +1282,12 @@ static __always_inline int __obi_protocol_http(struct pt_regs *ctx, bool use_bpf
     } else if (still_responding(info)) {
         info->end_monotime_ns = bpf_ktime_get_ns();
         info->resp_len += args->bytes_len;
+        // Meesho fork (alias patch): headers can span several response writes;
+        // keep looking for the echoed traceresponse while still in the header
+        // region and nothing was found yet.
+        if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+            scan_response_traceresponse(args, info, use_bpf_loop);
+        }
         http_send_large_buffer(ctx,
                                info,
                                &args->pid_conn,

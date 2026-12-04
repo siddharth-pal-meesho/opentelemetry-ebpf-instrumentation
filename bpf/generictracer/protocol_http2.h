@@ -123,6 +123,20 @@ static __always_inline u32 h2_hpack_window(const http2_grpc_request_t *h2g_info,
     return raw_len > skip ? raw_len - skip : 0;
 }
 
+// poisoning generations skip 0, which means never poisoned
+static __always_inline u8 h2_next_hpack_gen(const u8 gen) {
+    return gen == (u8)~0 ? 1 : gen + 1;
+}
+
+// copies the connection's poisoning state into an event
+static __always_inline void h2_set_hpack_state(http2_grpc_request_t *ev,
+                                               const http2_conn_info_data_t *conn) {
+    ev->hpack_flags = ((conn->req_hpack_poisoned != 0) * h2_hpack_req_unreliable) |
+                      ((conn->resp_hpack_poisoned != 0) * h2_hpack_resp_unreliable);
+    ev->req_hpack_gen = conn->req_hpack_poisoned;
+    ev->resp_hpack_gen = conn->resp_hpack_poisoned;
+}
+
 static __always_inline void
 http2_poison_hpack(http2_conn_stream_t *stream, http2_grpc_request_t *info, u8 flags) {
     http2_conn_info_data_t *conn =
@@ -130,26 +144,38 @@ http2_poison_hpack(http2_conn_stream_t *stream, http2_grpc_request_t *info, u8 f
     http2_grpc_request_t *stored = bpf_map_lookup_elem(&ongoing_http2_grpc, stream);
     if (flags & h2_hpack_req_unreliable) {
         if (conn) {
-            conn->req_hpack_poisoned = 1;
+            conn->req_hpack_poisoned = h2_next_hpack_gen(conn->req_hpack_poisoned);
         }
         if (info) {
             info->hpack_flags |= h2_hpack_req_unreliable;
+            info->req_hpack_gen = conn ? conn->req_hpack_poisoned : 0;
         }
         if (stored) {
             stored->hpack_flags |= h2_hpack_req_unreliable;
+            stored->req_hpack_gen = conn ? conn->req_hpack_poisoned : 0;
         }
     }
     if (flags & h2_hpack_resp_unreliable) {
         if (conn) {
-            conn->resp_hpack_poisoned = 1;
+            conn->resp_hpack_poisoned = h2_next_hpack_gen(conn->resp_hpack_poisoned);
         }
         if (info) {
             info->hpack_flags |= h2_hpack_resp_unreliable;
+            info->resp_hpack_gen = conn ? conn->resp_hpack_poisoned : 0;
         }
         if (stored) {
             stored->hpack_flags |= h2_hpack_resp_unreliable;
+            stored->resp_hpack_gen = conn ? conn->resp_hpack_poisoned : 0;
         }
     }
+}
+
+// Reads a response capture in halves: past the end of the user buffer a fault
+// then loses only the second half, not the frame the first half holds.
+static __always_inline void h2_read_ret_data(unsigned char *dst, const void *src) {
+    enum { k_half = k_kprobes_http2_ret_buf_size / 2 };
+    bpf_probe_read(dst, k_half, src);
+    bpf_probe_read(dst + k_half, k_half, (const unsigned char *)src + k_half);
 }
 
 static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
@@ -177,8 +203,7 @@ static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
         bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->stream.pid_conn);
     event->new_conn_id = conn ? conn->id : 0;
     if (conn) {
-        event->hpack_flags = (conn->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                             (conn->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+        h2_set_hpack_state(event, conn);
         if (http2_flag_new(conn->flags)) {
             event->hpack_flags |= h2_hpack_new_connection;
             conn->flags &= ~http2_conn_flag_new;
@@ -191,7 +216,7 @@ static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
     if (event_type == k_event_type_k_http2_request_headers) {
         bpf_probe_read(event->data, sizeof(event->data), buf);
     } else {
-        bpf_probe_read(event->ret_data, sizeof(event->ret_data), buf);
+        h2_read_ret_data(event->ret_data, buf);
     }
     bpf_ringbuf_submit(event, get_flags());
     return 1;
@@ -285,8 +310,7 @@ static __always_inline void http2_grpc_start(void *ctx,
         h2g_info->new_conn_id = h2g->id;
     }
     if (h2g) {
-        h2g_info->hpack_flags = (h2g->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                                (h2g->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+        h2_set_hpack_state(h2g_info, h2g);
     } else {
         h2g_info->hpack_flags = h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
     }
@@ -380,15 +404,14 @@ http2_grpc_end(http2_conn_stream_t *stream, http2_grpc_request_t *prev_info, voi
         http2_conn_info_data_t *conn =
             bpf_map_lookup_elem(&ongoing_http2_connections, &stream->pid_conn);
         if (conn) {
-            prev_info->hpack_flags = (conn->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                                     (conn->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+            h2_set_hpack_state(prev_info, conn);
         } else {
             prev_info->hpack_flags |= h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
         }
 
         http2_grpc_request_t *trace = events_ringbuf_reserve(sizeof(*trace), 0);
         if (trace) {
-            bpf_probe_read(prev_info->ret_data, k_kprobes_http2_ret_buf_size, u_buf);
+            h2_read_ret_data(prev_info->ret_data, u_buf);
             __builtin_memcpy(trace, prev_info, sizeof(http2_grpc_request_t));
             bpf_ringbuf_submit(trace, get_flags());
         }

@@ -100,7 +100,13 @@ type Decoder struct {
 
 	firstField       bool // processing the first field of the header block
 	tableSizeUpdates uint8
-	failedToIndex    bool
+
+	// partial is set once part of this direction's header stream went unobserved.
+	// The dynamic table then holds only the entries inserted since, which are
+	// exactly the peer's newest ones, so references to them still resolve; older
+	// entries are unknown and resolve to <BAD INDEX>. It clears once the tracked
+	// entries fill the table, as no unknown entry can remain beside them.
+	partial bool
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic
@@ -108,10 +114,9 @@ type Decoder struct {
 // parsed, in the same goroutine as calls to Write, before Write returns.
 func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decoder {
 	d := &Decoder{
-		emit:          emitFunc,
-		emitEnabled:   true,
-		firstField:    true,
-		failedToIndex: false,
+		emit:        emitFunc,
+		emitEnabled: true,
+		firstField:  true,
 	}
 	d.dynTab.table.init()
 	d.dynTab.allowedMaxSize = maxDynamicTableSize
@@ -176,6 +181,13 @@ type dynamicTable struct {
 func (dt *dynamicTable) setMaxSize(v uint32) {
 	dt.maxSize = v
 	dt.evict()
+}
+
+// reset drops every entry while keeping the size limits.
+func (dt *dynamicTable) reset() {
+	dt.table = headerFieldTable{}
+	dt.table.init()
+	dt.size = 0
 }
 
 func (dt *dynamicTable) add(f HeaderField) {
@@ -355,27 +367,54 @@ func (d *Decoder) parseFieldIndexed() error {
 	}
 	hf, ok := d.at(idx)
 	d.buf = buf
-	// One failed lookup means the dynamic table is out of sync with the peer's:
-	// from then on any dynamic resolution may name the wrong field, so emit
-	// <BAD INDEX> for all of them instead of a plausible-but-wrong header
-	if !ok || d.dynTableUnreliable(idx) {
-		d.failedToIndex = true
-		return d.callEmit(HeaderField{Name: "<BAD INDEX>", Value: ""})
+	if !ok {
+		d.lookupFailed()
+		return d.callEmit(HeaderField{Name: badIndexName})
+	}
+	if hf.Name == unknownName {
+		return d.callEmit(HeaderField{Name: badIndexName, Value: hf.Value})
 	}
 	return d.callEmit(HeaderField{Name: hf.Name, Value: hf.Value})
 }
 
-// dynTableUnreliable reports whether idx resolves through a dynamic table already
-// known to be out of sync with the peer's; static table entries stay valid
-func (d *Decoder) dynTableUnreliable(idx uint64) bool {
-	return d.failedToIndex && idx > uint64(staticTable.len())
+const (
+	badIndexName = "<BAD INDEX>"
+	// unknownName marks a tracked entry whose name referenced an unknown entry.
+	// Real header names are never empty, and the empty name keeps the entry's
+	// size a lower bound, so the table never evicts an entry the peer still has.
+	unknownName = ""
+	// entryOverhead is the fixed per-entry size of RFC 7541 section 4.1.
+	entryOverhead = 32
+)
+
+// DebugState reports the tracked table (entries, size, partial mode).
+func (d *Decoder) DebugState() (entries int, size uint32, partial bool) {
+	return d.dynTab.table.len(), d.dynTab.size, d.partial
 }
 
 // MarkUnreliable records that part of this direction's header stream was never
-// observed: the dynamic table may be out of sync with the peer's, so dynamic
-// resolutions must no longer be trusted.
+// observed. Every entry inserted before this point becomes unknown: the table
+// restarts empty and tracks only what is inserted from here on.
 func (d *Decoder) MarkUnreliable() {
-	d.failedToIndex = true
+	d.dynTab.reset()
+	d.partial = true
+}
+
+// lookupFailed handles a reference past the tracked table. While fully in sync
+// that means insertions were missed, so the table can no longer be trusted;
+// while partial it is just a reference to an entry from before the gap.
+func (d *Decoder) lookupFailed() {
+	if !d.partial {
+		d.MarkUnreliable()
+	}
+}
+
+// noteInsert leaves partial mode once the tracked entries leave no room for an
+// unknown one in the peer's table.
+func (d *Decoder) noteInsert() {
+	if d.partial && d.dynTab.size+entryOverhead > d.dynTab.maxSize {
+		d.partial = false
+	}
 }
 
 // (same invariants and behavior as parseHeaderFieldRepr)
@@ -391,12 +430,10 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 	var undecodedName undecodedString
 	if nameIdx > 0 {
 		ihf, ok := d.at(nameIdx)
-		if !ok || d.dynTableUnreliable(nameIdx) {
-			d.failedToIndex = true
-			hf.Name = "<BAD INDEX>"
-		} else {
-			hf.Name = ihf.Name
+		if !ok {
+			d.lookupFailed()
 		}
+		hf.Name = ihf.Name // unknownName when the lookup failed
 	} else {
 		undecodedName, buf, err = d.readString(buf)
 		if err != nil {
@@ -420,10 +457,16 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 		}
 	}
 	d.buf = buf
-	if it.indexed() && !d.failedToIndex {
+	if it.indexed() {
+		// an entry with an unknown name is still added: skipping it would shift
+		// every later index against the peer's table
 		d.dynTab.add(hf)
+		d.noteInsert()
 	}
 	hf.Sensitive = it.sensitive()
+	if hf.Name == unknownName {
+		hf.Name = badIndexName
+	}
 	return d.callEmit(hf)
 }
 
@@ -556,4 +599,70 @@ func (d *Decoder) decodeString(u undecodedString) (string, error) {
 	buf.Reset() // be nice to GC
 	bufPool.Put(buf)
 	return s, err
+}
+
+// PeekFirstField reports the first header field of block without changing the
+// decoder: its name (empty when it references an entry this decoder does not
+// track) and, for a literal, its value. Pseudo-headers must open a block, so
+// the first field tells a request block from a response or trailers block.
+func (d *Decoder) PeekFirstField(block []byte) (name, value string, ok bool) {
+	const (
+		sizeUpdateMask = 0xe0
+		sizeUpdate     = 0x20
+	)
+	p := block
+	for len(p) > 0 && p[0]&sizeUpdateMask == sizeUpdate {
+		var err error
+		if _, p, err = readVarInt(5, p); err != nil {
+			return "", "", false
+		}
+	}
+	if len(p) == 0 {
+		return "", "", false
+	}
+
+	b := p[0]
+	if b&0x80 != 0 {
+		idx, _, err := readVarInt(7, p)
+		if err != nil {
+			return "", "", false
+		}
+		hf, found := d.at(idx)
+		if !found {
+			return "", "", true
+		}
+		return hf.Name, hf.Value, true
+	}
+
+	prefix := byte(4)
+	if b&0xc0 == 0x40 {
+		prefix = 6
+	}
+	nameIdx, rest, err := readVarInt(prefix, p)
+	if err != nil {
+		return "", "", false
+	}
+	if nameIdx > 0 {
+		if hf, found := d.at(nameIdx); found {
+			name = hf.Name
+		}
+	} else {
+		u, r, err := d.readString(rest)
+		if err != nil {
+			return "", "", false
+		}
+		if name, err = d.decodeString(u); err != nil {
+			return "", "", false
+		}
+		rest = r
+	}
+	u, _, err := d.readString(rest)
+	if err != nil {
+		return name, "", true
+	}
+	value, err = d.decodeString(u)
+	if err != nil {
+		return name, "", true
+	}
+	return name, value, true
 }
