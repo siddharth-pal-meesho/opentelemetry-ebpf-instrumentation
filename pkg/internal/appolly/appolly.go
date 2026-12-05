@@ -107,6 +107,7 @@ func NewWithProtocolMetricSelection(ctx context.Context, ctxInfo *global.Context
 		&config.Attributes.Kubernetes,
 		processEventsHostDecorated,
 		processEventsKubeDecorated,
+		transform.WithRouteCatalog(config.Routes),
 	), swarm.WithID("KubeProcessEventDecoratorProvider"))
 
 	processEventsDockerDecorated := msg2.QueueFromConfig[exec.ProcessEvent](config, ctxInfo.Metrics, "processEventsDockerDecorated")
