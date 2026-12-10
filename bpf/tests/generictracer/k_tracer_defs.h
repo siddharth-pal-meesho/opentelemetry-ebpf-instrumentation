@@ -5,6 +5,7 @@
 
 #include <bpfcore/vmlinux.h>
 
+#include <common/backup_buffer.h>
 #include <common/connection_info.h>
 
 // The skb path is not exercised; dependents only need the symbol
@@ -44,4 +45,15 @@ static __always_inline void handle_buf_with_connection(void *ctx,
     test_last_direction = direction;
     test_last_orig_dport = orig_dport;
     test_last_sock = sk;
+}
+
+static __always_inline void handle_backup_buf_with_connection(void *ctx,
+                                                              pid_connection_info_t *pid_conn,
+                                                              backup_buffer_t *backup,
+                                                              int bytes_len,
+                                                              u8 direction,
+                                                              u16 orig_dport,
+                                                              struct sock *sk) {
+    handle_buf_with_connection(
+        ctx, pid_conn, backup->buf, bytes_len, NO_SSL, direction, orig_dport, sk);
 }
