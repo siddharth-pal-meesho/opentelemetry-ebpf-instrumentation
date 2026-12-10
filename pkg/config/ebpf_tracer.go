@@ -122,9 +122,10 @@ type EBPFTracer struct {
 
 	// HTTP2WholeHeaderBlocks (Meesho fork) appends every HTTP/2 header block
 	// that outgrows the inline capture to its event, up to one 16 KiB frame.
-	// Off, only a connection's first block goes whole: the request side counts
-	// what a later cut block hides from the connection's :authority, so the
-	// ring buffer carries the inline capture alone for it.
+	// On by default. Off, only a connection's first block goes whole: the
+	// request side counts what a later cut block hides from the connection's
+	// :authority, so the ring buffer carries the inline capture alone for it.
+	// That count can name the wrong host on a connection first seen mid-life.
 	HTTP2WholeHeaderBlocks bool `yaml:"http2_whole_header_blocks" env:"OTEL_EBPF_BPF_HTTP2_WHOLE_HEADER_BLOCKS" validate:"boolean"`
 
 	// Optimizes for getting requests information immediately when request response is seen
