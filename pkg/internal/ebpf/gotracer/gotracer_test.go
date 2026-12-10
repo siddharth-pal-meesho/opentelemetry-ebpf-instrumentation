@@ -1051,6 +1051,32 @@ func TestGo127HTTP2Probes(t *testing.T) {
 	}
 }
 
+// runHandler is where every HTTP/2 server stream starts, and where its request is
+// read. The two older servers start it with a *net/http.Request; the one inside
+// the standard library since Go 1.27 with its own *ServerRequest, which has
+// another layout and so another program.
+func TestHTTP2ServerRunHandlerProbesFollowTheRequestType(t *testing.T) {
+	setContextPropagationSupportForTest(t, true)
+
+	tracer := &Tracer{
+		cfg: &config.EBPFTracer{ContextPropagation: config.ContextPropagationHeaders},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tracer.bpfObjects.ObiUprobeHttp2serverConnRunHandler = &ebpf.Program{}
+	tracer.bpfObjects.ObiUprobeHttp2serverConnRunHandlerInternal = &ebpf.Program{}
+	probes := tracer.GoProbes()
+
+	for symbol, want := range map[string]*ebpf.Program{
+		"golang.org/x/net/http2.(*serverConn).runHandler":  tracer.bpfObjects.ObiUprobeHttp2serverConnRunHandler,
+		"net/http.(*http2serverConn).runHandler":           tracer.bpfObjects.ObiUprobeHttp2serverConnRunHandler,
+		"net/http/internal/http2.(*serverConn).runHandler": tracer.bpfObjects.ObiUprobeHttp2serverConnRunHandlerInternal,
+	} {
+		require.Len(t, probes[symbol], 1, symbol)
+		assert.Same(t, want, probes[symbol][0].Start, symbol)
+		assert.Nil(t, probes[symbol][0].End, symbol)
+	}
+}
+
 func TestManualSpanProbesDoNotRequireWriteUserSupport(t *testing.T) {
 	setContextPropagationSupportForTest(t, false)
 

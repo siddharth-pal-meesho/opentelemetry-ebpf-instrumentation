@@ -475,6 +475,19 @@ func startGRPCClientTarget(
 func attachGoTracer(t *testing.T, pid app.PID, mode config.ContextPropagationMode) func() {
 	t.Helper()
 
+	spans, stop := attachGoTracerSpans(t, pid, mode)
+	go func() {
+		for range spans {
+		}
+	}()
+	return stop
+}
+
+// attachGoTracerSpans is attachGoTracer for a test that reads the spans. The
+// channel is closed when the tracer stops, and must be drained until then.
+func attachGoTracerSpans(t *testing.T, pid app.PID, mode config.ContextPropagationMode) (<-chan []request.Span, func()) {
+	t.Helper()
+
 	cfg := obi.DefaultConfig
 	cfg.LogLevel = obi.LogLevelDebug
 	cfg.EBPF.BpfDebug = true
@@ -504,13 +517,14 @@ func attachGoTracer(t *testing.T, pid app.PID, mode config.ContextPropagationMod
 	}))
 
 	spans := msg.NewQueue[[]request.Span](msg.ChannelBufferLen(1))
+	out := spans.Subscribe()
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		processTracer.Run(runCtx, eventContext, spans)
 	}()
-	return func() {
+	return out, func() {
 		cancel()
 		select {
 		case <-done:
