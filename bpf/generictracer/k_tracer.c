@@ -518,10 +518,17 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         if (size > 0) {
             if (!ssl) {
                 unsigned char *buf = iovec_memory();
+                // Meesho fork: the request past the copy, for the HTTP/1 Host scan.
+                const void *send_user_buf = NULL;
+                u32 send_user_len = 0;
                 if (buf) {
                     const size_t avail = size;
 
                     size = read_msghdr_buf(msg, buf, size);
+                    if (size > 0 && (size_t)size < avail) {
+                        send_user_buf = msghdr_user_buf(msg);
+                        send_user_len = (u32)avail;
+                    }
 
                     // A memory BIO stack reaches the socket from the event
                     // loop, after the SSL_write uprobe has returned. Bind it
@@ -613,8 +620,16 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
 
                         bpf_map_delete_elem(&msg_buffers, &e_key);
                         // Logically last for !ssl.
-                        handle_buf_with_connection(
-                            ctx, &s_args.p_conn, buf, size, NO_SSL, TCP_SEND, orig_dport, sk);
+                        handle_user_buf_with_connection(ctx,
+                                                        &s_args.p_conn,
+                                                        buf,
+                                                        size,
+                                                        send_user_buf,
+                                                        send_user_len,
+                                                        NO_SSL,
+                                                        TCP_SEND,
+                                                        orig_dport,
+                                                        sk);
                     }
                 }
                 bpf_map_delete_elem(&msg_buffers, &e_key);

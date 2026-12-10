@@ -31,11 +31,36 @@ static __always_inline bool http1_header_scan_enabled(const call_protocol_args_t
            capture_header_buffer && args->protocols.http;
 }
 
+// Meesho fork: a request's later buffers do not start with a method, so they
+// never reach obi_protocol_http. Continue an unfinished Host scan on them.
+static __always_inline void continue_http1_host_scan(call_protocol_args_t *args,
+                                                     bool use_bpf_loop) {
+    if (!use_bpf_loop || !g_bpf_loop_enabled || !args->protocols.http) {
+        return;
+    }
+
+    http_info_t *info = bpf_map_lookup_elem(&ongoing_http, &args->pid_conn);
+    if (!info || info->submitted || !still_reading(info) ||
+        info->host_scan.phase == k_http1_host_done ||
+        http_response_direction(info, args->direction) || info->ssl != args->ssl) {
+        return;
+    }
+
+    u8 packet_type = 0;
+    if (is_http(args->small_buf, MIN_HTTP_SIZE, &packet_type)) {
+        return;
+    }
+
+    scan_http1_request_host(info, args);
+}
+
 static __always_inline int handle_buf_with_args(void *ctx, bool use_bpf_loop) {
     call_protocol_args_t *args = protocol_args();
     if (!args) {
         return 0;
     }
+
+    continue_http1_host_scan(args, use_bpf_loop);
 
     if (http1_header_scan_enabled(args, use_bpf_loop)) {
         http1_header_scan_t *scan = bpf_map_lookup_elem(&http1_header_scans, &args->pid_conn);
