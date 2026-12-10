@@ -332,12 +332,24 @@ func (a *apiDepTracker) peerPlace(span *request.Span, cluster string) apiDepPlac
 	if !span.IsClientSpan() {
 		return a.placer.place(span.Peer, cluster)
 	}
-	addr := request.HTTPClientServerAddr(span)
+	addr := apiDepServerAddr(span)
 	if !isIPAddress(addr) {
 		return apiDepPlace{}
 	}
 
 	return a.placer.place(addr, cluster)
+}
+
+// apiDepServerAddr names where a call went. HTTP and gRPC carry the host on
+// the wire; the other protocols carry none, so their server keeps the name
+// resolved for the address dialed.
+func apiDepServerAddr(span *request.Span) string {
+	switch span.Type {
+	case request.EventTypeHTTPClient, request.EventTypeGRPCClient:
+		return request.HTTPClientServerAddr(span)
+	default:
+		return request.HostAsServer(span)
+	}
 }
 
 func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, key string) []apiDepRecord {
@@ -348,7 +360,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		arrived:    a.now(),
 		dstAPI:     span.TraceName(),
 		dstKey:     key,
-		serverAddr: apiDepHost(request.HTTPClientServerAddr(span)),
+		serverAddr: apiDepHost(apiDepServerAddr(span)),
 		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
 	}

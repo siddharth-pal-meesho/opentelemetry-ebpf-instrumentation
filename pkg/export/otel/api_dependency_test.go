@@ -490,3 +490,33 @@ func TestAPIDep_InternalSpansLinkCallsToTheirRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIDep_ServerAddrByProtocol(t *testing.T) {
+	tests := []struct {
+		name     string
+		spanType request.EventType
+		want     string
+	}{
+		{name: "HTTP without a host on the wire is the address dialed", spanType: request.EventTypeHTTPClient, want: "10.1.2.3"},
+		{name: "gRPC without an authority is the address dialed", spanType: request.EventTypeGRPCClient, want: "10.1.2.3"},
+		{name: "Redis keeps the resolved name", spanType: request.EventTypeRedisClient, want: "redis-cart"},
+		{name: "SQL keeps the resolved name", spanType: request.EventTypeSQLClient, want: "redis-cart"},
+		{name: "Kafka keeps the resolved name", spanType: request.EventTypeKafkaClient, want: "redis-cart"},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr, c, _ := newTestTracker()
+			id := tid(byte(60 + i))
+
+			call := clientSpan(id, "/stock", "10.1.2.3", true)
+			call.Type = tt.spanType
+			call.HostName = "redis-cart"
+			tr.Span(call)
+			tr.Span(serverSpan(id, "/orders"))
+
+			require.Len(t, c.adds, 1)
+			assert.Equal(t, tt.want, c.adds[0]["server_address"])
+		})
+	}
+}
