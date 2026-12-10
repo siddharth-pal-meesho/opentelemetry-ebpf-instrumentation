@@ -276,7 +276,15 @@ func HTTPClientHost(span *Span) string {
 		return host
 	}
 
-	return HostAsServer(span)
+	return DialedAddr(span)
+}
+
+// DialedAddr is the address a client call connected to, for a call whose host
+// was not on the wire. Meesho fork: never a name looked up for the address.
+// Behind CoreDNS rewrites and CNAMEs, a Kubernetes Service or reverse-DNS name
+// for the address names the proxy, or another hostname that shares it.
+func DialedAddr(span *Span) string {
+	return span.Host
 }
 
 // HTTPClientServerAddr returns the server.address of an HTTP client request,
@@ -292,6 +300,9 @@ func HTTPClientServerAddr(span *Span) string {
 func GRPCServerAddr(span *Span) string {
 	if span.RequestAuthority != "" {
 		return HostWithoutPort(span.RequestAuthority)
+	}
+	if span.IsClientSpan() {
+		return DialedAddr(span)
 	}
 	return HostAsServer(span)
 }

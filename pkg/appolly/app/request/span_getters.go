@@ -110,6 +110,9 @@ func spanOTELGetters(name attr.Name) (attributes.Getter[*Span, attribute.KeyValu
 			if s.RequestAuthority != "" {
 				return ServerAddr(HostWithoutPort(s.RequestAuthority))
 			}
+			if s.Type == EventTypeGRPCClient {
+				return ServerAddr(DialedAddr(s))
+			}
 			return ServerAddr(HostAsServer(s))
 		}
 	case attr.ServerPort:
