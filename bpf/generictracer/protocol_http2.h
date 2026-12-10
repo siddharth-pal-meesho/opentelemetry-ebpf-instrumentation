@@ -55,7 +55,7 @@ SCRATCH_MEM_SIZED(h2_tp_huff_out, k_hpack_value_len_tp)
 
 // a cut frame being saved, and the read it continues into
 SCRATCH_MEM_TYPED(h2_cut_frame, h2_cut_frame_t)
-SCRATCH_MEM_SIZED(h2_joined, k_kprobes_http2_buf_size + k_iovec_max_len)
+SCRATCH_MEM_SIZED(h2_joined, k_h2_cut_keep_len + k_iovec_max_len)
 
 static __always_inline grpc_frames_ctx_t *grpc_ctx() {
     return bpf_map_lookup_elem(&grpc_frames_ctx_mem, &(int){0});
@@ -508,8 +508,8 @@ static __always_inline u8 h2_keeps_cut_frame(const grpc_frames_ctx_t *g_ctx,
 
     const u32 remaining = g_ctx->args.bytes_len - g_ctx->pos;
     const u32 frame_size = frame->length + k_frame_header_len;
-    return remaining < k_frame_header_len || (is_headers_frame(frame) && frame_size > remaining &&
-                                              frame_size <= k_kprobes_http2_buf_size);
+    return remaining < k_frame_header_len ||
+           (is_headers_frame(frame) && frame_size > remaining && frame_size <= k_h2_cut_keep_len);
 }
 
 static __always_inline u8 h2_frame_plausible(const frame_header_t *frame) {
@@ -547,7 +547,7 @@ static __always_inline void h2_save_cut_frame(const grpc_frames_ctx_t *g_ctx) {
         const u32 remaining = bytes_len - pos;
         if (h2_keeps_cut_frame(g_ctx, &frame)) {
             u32 len = remaining;
-            bpf_clamp_umax(len, k_kprobes_http2_buf_size);
+            bpf_clamp_umax(len, k_h2_cut_keep_len);
             u32 at = pos;
             bpf_clamp_umax(at, k_iovec_max_len);
             bpf_probe_read(cut->data, len, (const unsigned char *)g_ctx->args.u_buf + at);
@@ -593,7 +593,7 @@ static __always_inline void h2_resume_cut_frame(grpc_frames_ctx_t *g_ctx) {
     } else if (!cut->skip && cut->len) {
         unsigned char *joined = h2_joined_mem();
         u32 kept = cut->len;
-        bpf_clamp_umax(kept, k_kprobes_http2_buf_size);
+        bpf_clamp_umax(kept, k_h2_cut_keep_len);
         u32 len = read_len;
         bpf_clamp_umax(len, k_iovec_max_len);
 
