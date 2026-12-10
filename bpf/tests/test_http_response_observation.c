@@ -124,8 +124,15 @@ static void test_struct_grew_by_exactly_the_snapshot(void) {
     assert_true(sizeof(http_info_t) % 8 == 0, "http_info_t stays 8-byte aligned in size");
     assert_true(offsetof(http_info_t, response_bytes_at_request) % sizeof(u64) == 0,
                 "the snapshot is aligned, so it added no padding beyond its own word");
-    assert_true(offsetof(http_info_t, response_observation) + sizeof(u8) == sizeof(http_info_t),
-                "the marker is the record's last byte, in padding that already existed");
+    // Meesho fork: host_scan (the request's Host header) follows the marker; the
+    // marker still sits in the padding that ended the record before it.
+    const size_t after_marker = offsetof(http_info_t, response_observation) + sizeof(u8);
+    assert_true(offsetof(http_info_t, host_scan) >= after_marker &&
+                    offsetof(http_info_t, host_scan) - after_marker < sizeof(u32),
+                "the marker is followed only by alignment, then the host scan");
+    assert_true(offsetof(http_info_t, host_scan) + sizeof(http1_host_scan_t) + sizeof(u64) >
+                    sizeof(http_info_t),
+                "the host scan closes the record, with at most alignment after it");
 }
 
 // Both outcomes travel the identical path out. Userspace decides what to do with the

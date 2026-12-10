@@ -14,6 +14,7 @@
 #include <common/common.h>
 #include <common/connection_info.h>
 #include <common/event_defs.h>
+#include <common/http1_host.h>
 #include <common/http_types.h>
 #include <common/http_trace_parent.h>
 #include <common/large_buffers.h>
@@ -464,6 +465,22 @@ static __always_inline int http_send_large_buffer(void *ctx,
     return 0;
 }
 
+// Meesho fork: reads the request's Host header from this buffer, past the
+// FULL_BUF_SIZE copy in info->buf. Same source as the traceparent scan: the
+// kprobe copy, or the user buffer when the copy was truncated.
+static __always_inline void scan_http1_request_host(http_info_t *info,
+                                                    const call_protocol_args_t *args) {
+    const bool truncated = args->user_buf != 0;
+    const unsigned char *src = (const unsigned char *)(truncated ? args->user_buf : args->u_buf);
+    const u32 len = truncated ? args->user_len : (u32)args->bytes_len;
+
+    http1_host_read(&info->host_scan, src, len);
+    bpf_d_printk("host scan len=%d, result=%d, bytes=%d",
+                 len,
+                 info->host_scan.result,
+                 info->host_scan.bytes);
+}
+
 static __always_inline int __obi_continue2_protocol_http(struct pt_regs *ctx,
                                                          call_protocol_args_t *args,
                                                          http_info_t *info,
@@ -489,6 +506,11 @@ static __always_inline int __obi_continue2_protocol_http(struct pt_regs *ctx,
     // we copy some small part of the buffer to the info trace event, so that we can process an event even with
     // incomplete trace info in user space.
     read_request_buf(info, args);
+    // A kept-alive connection reuses info: start this request's scan afresh.
+    __builtin_memset(&info->host_scan, 0, sizeof(info->host_scan));
+    if (args->use_bpf_loop) {
+        scan_http1_request_host(info, args);
+    }
     process_http_request(info,
                          args->bytes_len,
                          meta,
@@ -1271,6 +1293,9 @@ static __always_inline int __obi_protocol_http(struct pt_regs *ctx, bool use_bpf
     } else if (still_reading(info)) {
         // print here
         info->len += args->bytes_len;
+        if (use_bpf_loop && info->host_scan.phase != k_http1_host_done) {
+            scan_http1_request_host(info, args);
+        }
         http_send_large_buffer(ctx,
                                info,
                                &args->pid_conn,
