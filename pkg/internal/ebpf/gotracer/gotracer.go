@@ -510,7 +510,7 @@ func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error) {
 	return []*ebpfcommon.SpecBundle{{
 		Spec:      spec,
 		Objects:   &p.bpfObjects,
-		Constants: p.constants(ebpfconvenience.ScaledMaxEntries(spec.Maps[BpfMapEvents], p.cfg.MapsConfig.GlobalScaleFactor)),
+		Constants: p.constants(ebpfconvenience.ScaledEventsEntries(spec.Maps[BpfMapEvents], p.cfg.MapsConfig.GlobalScaleFactor, p.cfg.MapsConfig.EventsRingBufScaleFactor)),
 	}}, nil
 }
 
@@ -1886,7 +1886,7 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 			Start: p.bpfObjects.ObiUprobeHttp2serverConnRunHandler, // http2 server connection tracking, vendored in go
 		}},
 		"net/http/internal/http2.(*serverConn).runHandler": {{
-			Start: p.bpfObjects.ObiUprobeHttp2serverConnRunHandler,
+			Start: p.bpfObjects.ObiUprobeHttp2serverConnRunHandlerInternal, // its request is a *ServerRequest
 		}},
 		"golang.org/x/net/http2.(*serverConn).processHeaders": {{
 			Start: p.bpfObjects.ObiUprobeHttp2ServerProcessHeaders, // http2 server request header parsing

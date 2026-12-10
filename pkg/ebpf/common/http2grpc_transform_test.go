@@ -990,7 +990,7 @@ func observeH2Headers(t *testing.T, parseContext *EBPFParseContext, event BPFHTT
 	if wireLen := headerBlockWireLen(buf); wireLen > 0 {
 		event.Len = int32(wireLen)
 	}
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event, nil))
 }
 
 func headerBlockWireLen(buf []byte) int {
@@ -1112,7 +1112,7 @@ func TestCoalescedDataDoesNotPoisonHeaderState(t *testing.T) {
 	coalesced := append(append([]byte(nil), firstFrame...), dataFrame...)
 	first := h2Event(coalesced, nil, 810, 1)
 	first.Flags = EventTypeKHTTP2RequestHeaders
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first, nil))
 	require.Equal(t, pathA, completeH2(t, parseContext, first).Path)
 
 	second := h2Event(enc.frame(t, requestFields(pathA, "00-06f46c3e09e28ec908c07d784c0bd10c-de2edfcb452449bf-01")), nil, 810, 3)
@@ -1237,8 +1237,9 @@ func TestResponseContinuationAdvancesDecoder(t *testing.T) {
 	require.Equal(t, 7, completeH2(t, parseContext, event).Status)
 }
 
-// A truncated block may still yield literals captured before the cut, but its
-// missing table mutations make later dynamic indexes unsafe.
+// A truncated block still yields the literals captured before the cut. On a
+// connection seen from its start, the next request realigns on its :authority,
+// so its indexed :path reads too: here a client that sends :path first.
 func TestOversizedHeadersBlockStillResolves(t *testing.T) {
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 	enc := &h2ConnEncoder{}
@@ -1256,7 +1257,9 @@ func TestOversizedHeadersBlockStillResolves(t *testing.T) {
 
 	next := h2Event(enc.frame(t, requestFields(pathA, "00-06f46c3e09e28ec908c07d784c0bd10c-de2edfcb452449bf-01")), nil, 1024, 3)
 	observeH2Headers(t, parseContext, next, EventTypeKHTTP2RequestHeaders)
-	require.Equal(t, "*", completeH2(t, parseContext, next).Path)
+	span = completeH2(t, parseContext, next)
+	require.Equal(t, pathA, span.Path)
+	require.Equal(t, "ipservice.ipservice.svc.cluster.local:9090", span.RequestAuthority)
 }
 
 // When a stream ends on a DATA frame, its response capture starts at that frame,

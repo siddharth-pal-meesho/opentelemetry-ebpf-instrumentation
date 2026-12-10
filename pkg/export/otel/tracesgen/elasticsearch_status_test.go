@@ -113,9 +113,17 @@ func TestTraceAttributesSelector_ElasticsearchNamespace(t *testing.T) {
 			attrs := AttrsToMap(TraceAttributesSelector(span, map[attr.Name]struct{}{}))
 			address, ok := attrs.Get("server.address")
 			require.True(t, ok)
-			assert.NotEqual(t, "172.18.0.2", address.Str())
 			assert.Equal(t, "search "+address.Str()+":9200", span.TraceName())
 		}
+
+		// Meesho fork: with no Host on the wire the server is the address the
+		// call dialed, never a name looked up for it.
+		attrs := AttrsToMap(TraceAttributesSelector(resolved, map[attr.Name]struct{}{}))
+		address, _ := attrs.Get("server.address")
+		assert.Equal(t, "172.18.0.2", address.Str())
+		attrs = AttrsToMap(TraceAttributesSelector(requested, map[attr.Name]struct{}{}))
+		address, _ = attrs.Get("server.address")
+		assert.Equal(t, "search.internal", address.Str())
 	})
 
 	t.Run("does not repeat the port the Host header carries", func(t *testing.T) {

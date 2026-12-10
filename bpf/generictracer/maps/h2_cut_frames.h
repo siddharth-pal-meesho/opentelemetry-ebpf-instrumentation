@@ -11,12 +11,18 @@
 #include <common/map_sizing.h>
 #include <common/pin_internal.h>
 
+// Meesho fork: a HEADERS frame up to this size that a read ends inside of is
+// kept and parsed whole with the next read. A header block that is cut resets
+// the HPACK table in userspace, which loses :authority and :path on a
+// connection that only ever sends them as table references.
+enum { k_h2_cut_keep_len = 4096 };
+
 // The frame a read ended inside of: kept whole when it fits, else the bytes of it left to skip
 typedef struct h2_cut_frame {
     u32 skip;
     u16 len;
     u8 _pad[2];
-    unsigned char data[k_kprobes_http2_buf_size];
+    unsigned char data[k_h2_cut_keep_len];
 } h2_cut_frame_t;
 
 struct {

@@ -6,6 +6,8 @@
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
 
+#include <common/algorithm.h>
+#include <common/backup_buffer.h>
 #include <common/connection_info.h>
 #include <common/http_info.h>
 #include <common/http_types.h>
@@ -68,6 +70,10 @@ static __always_inline call_protocol_args_t *make_protocol_args(const pid_connec
     args->u_buf = (u64)u_buf;
     args->user_buf = 0;
     args->user_len = 0;
+    args->total_len = (u32)bytes_len;
+    args->readable_len = (u32)bytes_len;
+    args->seq = 0;
+    args->seq_valid = 0;
     args->lw_thread = lw_thread;
     args->protocols = protocols;
     args->protocol_type = protocol_type_for_conn_info(info);
@@ -81,17 +87,26 @@ static __always_inline call_protocol_args_t *make_protocol_args(const pid_connec
     return args;
 }
 
-// user_buf is the user buffer that u_buf holds a truncated copy of, or NULL.
-static __always_inline void handle_user_buf_with_connection(void *ctx,
-                                                            pid_connection_info_t *pid_conn,
-                                                            void *u_buf,
-                                                            int bytes_len,
-                                                            const void *user_buf,
-                                                            u32 user_len,
-                                                            u8 ssl,
-                                                            u8 direction,
-                                                            u16 orig_dport,
-                                                            struct sock *sk) {
+// Hands a buffer to the protocol parsers together with where it sits in its
+// connection's byte stream:
+//   - user_buf: the user buffer u_buf holds a truncated copy of, or NULL;
+//   - total_len: the bytes the syscall carried;
+//   - readable_len: the bytes readable at u_buf;
+//   - seq: the TCP sequence of the first byte, when seq_valid.
+// Scalars and not a struct: the tcp_sendmsg probe has no stack left for one.
+static __always_inline void handle_stream_buf_with_connection(void *ctx,
+                                                              pid_connection_info_t *pid_conn,
+                                                              void *u_buf,
+                                                              int bytes_len,
+                                                              const void *user_buf,
+                                                              u32 total_len,
+                                                              u32 readable_len,
+                                                              u32 seq,
+                                                              u8 seq_valid,
+                                                              u8 ssl,
+                                                              u8 direction,
+                                                              u16 orig_dport,
+                                                              struct sock *sk) {
     call_protocol_args_t *args = make_protocol_args(pid_conn,
                                                     k_lw_thread_none,
                                                     k_protocol_selector_all,
@@ -105,10 +120,14 @@ static __always_inline void handle_user_buf_with_connection(void *ctx,
         return;
     }
 
-    if (user_buf && user_len > (u32)bytes_len) {
+    if (user_buf && total_len > (u32)bytes_len) {
         args->user_buf = (u64)user_buf;
-        args->user_len = user_len;
+        args->user_len = total_len;
     }
+    args->total_len = total_len;
+    args->readable_len = readable_len;
+    args->seq = seq;
+    args->seq_valid = seq_valid;
 
     preempt_guarded_tail_call(ctx, &jump_table, k_tail_handle_buf_with_args);
 }
@@ -121,8 +140,43 @@ static __always_inline void handle_buf_with_connection(void *ctx,
                                                        u8 direction,
                                                        u16 orig_dport,
                                                        struct sock *sk) {
-    handle_user_buf_with_connection(
-        ctx, pid_conn, u_buf, bytes_len, NULL, 0, ssl, direction, orig_dport, sk);
+    handle_stream_buf_with_connection(ctx,
+                                      pid_conn,
+                                      u_buf,
+                                      bytes_len,
+                                      NULL,
+                                      (u32)bytes_len,
+                                      (u32)bytes_len,
+                                      0,
+                                      0,
+                                      ssl,
+                                      direction,
+                                      orig_dport,
+                                      sk);
+}
+
+// For the socket filter's capture, which holds only the first
+// k_backup_buffer_len bytes of what the syscall carried.
+static __always_inline void handle_backup_buf_with_connection(void *ctx,
+                                                              pid_connection_info_t *pid_conn,
+                                                              backup_buffer_t *backup,
+                                                              int bytes_len,
+                                                              u8 direction,
+                                                              u16 orig_dport,
+                                                              struct sock *sk) {
+    handle_stream_buf_with_connection(ctx,
+                                      pid_conn,
+                                      backup->buf,
+                                      bytes_len,
+                                      NULL,
+                                      (u32)bytes_len,
+                                      min((u32)bytes_len, (u32)k_backup_buffer_len),
+                                      0,
+                                      0,
+                                      NO_SSL,
+                                      direction,
+                                      orig_dport,
+                                      sk);
 }
 
 static __always_inline void handle_light_weight_thread_buf(void *ctx,

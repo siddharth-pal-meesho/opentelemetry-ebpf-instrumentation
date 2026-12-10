@@ -39,6 +39,10 @@ type MapsConfig struct {
 	//   < 0: shrinks size (1/2 per step)
 	//   = 0: no change
 	GlobalScaleFactor int `yaml:"global_scale_factor" validate:"gte=-3,lte=3"`
+	// EventsRingBufScaleFactor scales the events ring buffer, the one every
+	// request event goes through, in powers of two on top of GlobalScaleFactor,
+	// and leaves every other map as it is: 3 makes the 1 MiB buffer 8 MiB.
+	EventsRingBufScaleFactor int `yaml:"events_ringbuf_scale_factor" validate:"gte=-3,lte=3"`
 }
 
 // EBPFTracer configuration for eBPF programs
@@ -115,6 +119,14 @@ type EBPFTracer struct {
 	// kernel CPU to busy Go services. Setups that only export metrics do not need these links.
 	// Loaded from Config v2 only.
 	DisableGoChannelLinks bool `yaml:"-" env:"-"`
+
+	// HTTP2WholeHeaderBlocks (Meesho fork) appends every HTTP/2 header block
+	// that outgrows the inline capture to its event, up to one 16 KiB frame.
+	// On by default. Off, only a connection's first block goes whole: the
+	// request side counts what a later cut block hides from the connection's
+	// :authority, so the ring buffer carries the inline capture alone for it.
+	// That count can name the wrong host on a connection first seen mid-life.
+	HTTP2WholeHeaderBlocks bool `yaml:"http2_whole_header_blocks" env:"OTEL_EBPF_BPF_HTTP2_WHOLE_HEADER_BLOCKS" validate:"boolean"`
 
 	// Optimizes for getting requests information immediately when request response is seen
 	HighRequestVolume bool `yaml:"high_request_volume" env:"OTEL_EBPF_BPF_HIGH_REQUEST_VOLUME" validate:"boolean"`

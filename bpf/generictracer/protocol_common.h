@@ -112,6 +112,17 @@ static __always_inline int read_msghdr_buf(struct msghdr *msg, unsigned char *bu
     return read_iovec_ctx(&ctx, buf, max_len);
 }
 
+// Meesho fork: the user buffer behind a single-segment msghdr, which
+// read_msghdr_buf copies only up to k_iovec_max_len bytes of. NULL otherwise.
+static __always_inline const void *msghdr_user_buf(struct msghdr *msg) {
+    iovec_iter_ctx ctx;
+
+    struct iov_iter___dummy *iov_iter = (struct iov_iter___dummy *)&msg->msg_iter;
+    get_iovec_ctx(&ctx, iov_iter);
+
+    return iovec_user_buf(&ctx);
+}
+
 static __always_inline enum event_source_type event_source(lw_thread_t lw_thread) {
     if (lw_thread != k_lw_thread_none) {
         return k_event_source_lw_thread;

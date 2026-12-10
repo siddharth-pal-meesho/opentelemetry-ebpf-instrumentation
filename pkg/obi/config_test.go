@@ -207,6 +207,7 @@ discovery:
 			TCBackend:                 config.TCBackendAuto,
 			DNSRequestTimeout:         5 * time.Second,
 			ContextPropagation:        config.ContextPropagationDisabled,
+			HTTP2WholeHeaderBlocks:    true,
 			RedisDBCache: config.RedisDBCacheConfig{
 				Enabled: false,
 				MaxSize: 1000,
