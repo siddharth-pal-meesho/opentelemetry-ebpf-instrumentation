@@ -81,6 +81,32 @@ func checkCatalogOrder(t *testing.T, cfg *RoutesConfig) {
 	assert.Equal(t, heuristicRoute(t, "/api/2.0/product"), spans[5].Route, "a service without a list keeps the heuristic")
 }
 
+// A Go server span arrives with its mux pattern as the route.
+func checkCatalogBeatsRouterPattern(t *testing.T, cfg *RoutesConfig) {
+	withList := catalogService()
+	spans := runRouter(t, cfg, []request.Span{
+		{Type: request.EventTypeHTTP, Service: withList, Path: "/orders/42", Route: "/orders/"},
+		{Type: request.EventTypeHTTP, Service: withList, Path: "/api/1.0/clp", Route: "/api/"},
+		{Type: request.EventTypeHTTP, Service: svc.Attrs{}, Path: "/orders/42", Route: "/orders/:id"},
+	})
+	require.Len(t, spans, 3)
+	assert.Equal(t, "/orders/{id}", spans[0].Route, "in the list: the list's route, not the mux pattern")
+	assert.Equal(t, "/api/", spans[1].Route, "not in the list: the mux pattern stays")
+	assert.Equal(t, "/orders/:id", spans[2].Route, "a service without a list keeps the mux pattern")
+}
+
+func TestCatalogRouteReplacesTheRoutersPattern(t *testing.T) {
+	checkCatalogBeatsRouterPattern(t, &RoutesConfig{Unmatch: UnmatchHeuristic})
+}
+
+func TestCatalogRouteReplacesTheRoutersPatternWithDirectionalPolicies(t *testing.T) {
+	heuristic := services.RoutePolicy{Unmatch: services.UnmatchHeuristic}
+	checkCatalogBeatsRouterPattern(t, &RoutesConfig{Directional: &services.DirectionalRoutePolicies{
+		Incoming: heuristic,
+		Outgoing: heuristic,
+	}})
+}
+
 func TestCatalogRoutesNameServerSpansFirst(t *testing.T) {
 	checkCatalogOrder(t, &RoutesConfig{Unmatch: UnmatchHeuristic})
 }

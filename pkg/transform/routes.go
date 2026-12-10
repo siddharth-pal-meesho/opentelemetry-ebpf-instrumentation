@@ -199,6 +199,7 @@ func (rn *routerNode) provideRoutes(_ context.Context) (swarm.RunFunc, error) {
 						setSpanIgnoreMode(ignoreMode, s)
 					}
 				}
+				preferCatalogRoute(s)
 				if s.Route == "" && routesEnabled {
 					s.Route = matcher.Find(s.Path)
 				}
@@ -288,6 +289,7 @@ func (rn *routerNode) applyDirectionalPolicy(span *request.Span) {
 		setSpanIgnoreMode(IgnoreMode(ignoreMode), span)
 	}
 
+	preferCatalogRoute(span)
 	if span.Route == "" {
 		span.Route = policy.Matcher.Find(span.Path)
 	}
@@ -455,6 +457,19 @@ func chooseUnmatchPolicy(rn *routerNode) (func(rn *routerNode, span *request.Spa
 	}
 
 	return unmatchAction, nil
+}
+
+// preferCatalogRoute replaces a route the application's own router reported
+// (a Go mux pattern) with the route catalog's, when the catalog knows the
+// path. Both ends of a call then name it from the same list, and a mux that
+// mounts a subtree ("/api/") no longer folds every path under it into one API.
+func preferCatalogRoute(s *request.Span) {
+	if s.Route == "" {
+		return
+	}
+	if listed := catalogRoute(s); listed != "" {
+		s.Route = listed
+	}
 }
 
 // catalogRoute names an HTTP span from the route catalog (routes.catalog):
