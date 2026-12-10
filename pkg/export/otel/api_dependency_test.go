@@ -5,6 +5,7 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -519,4 +520,38 @@ func TestAPIDep_ServerAddrByProtocol(t *testing.T) {
 			assert.Equal(t, tt.want, c.adds[0]["server_address"])
 		})
 	}
+}
+
+func TestAPIDep_MatchKeysPerAPIAreBounded(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	entries := &fakeCounter{}
+	tr.entries = entries
+
+	// One API name over many match keys: every call has its own.
+	const calls = apiDepMaxKeysPerAPI + 10
+	for i := range calls {
+		id := tidN(1000 + i)
+		path := fmt.Sprintf("/catalog.Products/Get%c%c", 'A'+i/26, 'a'+i%26)
+
+		call := clientSpan(id, "/catalog", "catalog.prd.meesho.int", true)
+		call.Path = path
+		entry := serverSpan(id, "/catalog")
+		entry.Path = path
+		tr.Span(call)
+		tr.Span(entry)
+	}
+
+	dstKeys, entryKeys := map[string]int{}, map[string]int{}
+	for _, a := range c.adds {
+		dstKeys[a["dst_key"]]++
+	}
+	for _, a := range entries.adds {
+		entryKeys[a["entry_key"]]++
+	}
+
+	require.Len(t, c.adds, calls, "every call is still counted")
+	assert.Len(t, dstKeys, apiDepMaxKeysPerAPI+1)
+	assert.Equal(t, 10, dstKeys[""])
+	assert.Len(t, entryKeys, apiDepMaxKeysPerAPI+1)
+	assert.Equal(t, 10, entryKeys[""])
 }

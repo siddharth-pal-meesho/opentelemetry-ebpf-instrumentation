@@ -83,6 +83,7 @@ const (
 	apiDepMaxLinksPerTrace   = 32    // internal spans remembered per trace
 	apiDepMaxLinkDepth       = 8     // internal spans followed up to an entry
 	apiDepMaxPairs           = 2048  // distinct label pairs per instance
+	apiDepMaxKeysPerAPI      = 16    // match keys per API; past it the key label is empty
 	apiDepMaxEntryKeys       = 8192  // distinct entry label sets per instance (callers multiply them)
 	apiDepMaxPairSets        = 8192  // pair label sets kept built (parented, join and server vary per pair)
 
@@ -180,6 +181,9 @@ type apiDepTracker struct {
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[4]string]struct{}
+	// keys holds the match keys seen per API. Paths that do not fold into a
+	// few shapes would otherwise use up the instance's label budget.
+	keys map[[4]string]map[string]struct{}
 	// hosts and pairSet keep each counter's label set built, so a repeated
 	// entry or call is counted without building (sorting and hashing) it again
 	hosts   map[apiDepEntryKey]apiDepSet
@@ -214,6 +218,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		traces:  map[trace2.TraceID]*apiDepTrace{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[4]string]struct{}{},
+		keys:    map[[4]string]map[string]struct{}{},
 		hosts:   map[apiDepEntryKey]apiDepSet{},
 		pairSet: map[apiDepPairLabels]apiDepSet{},
 		placer:  placer,
@@ -635,8 +640,9 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	if a.entries == nil {
 		return
 	}
-	key := apiDepEntryKey{api: e.api, key: e.key, host: e.host, client: e.client}
 	a.mu.Lock()
+	matchKey := a.boundedKeyLocked([4]string{"entry", e.api, e.host}, e.key)
+	key := apiDepEntryKey{api: e.api, key: matchKey, host: e.host, client: e.client}
 	instance := a.instance
 	cached, known := a.hosts[key]
 	if !known && len(a.hosts) >= apiDepMaxEntryKeys {
@@ -647,7 +653,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	if !known || !cached.builtFor(cluster, instance, local) {
 		attrs := []attribute.KeyValue{
 			attribute.String("entry_api", e.api),
-			attribute.String("entry_key", e.key),
+			attribute.String("entry_key", matchKey),
 			attribute.String("entry_host", e.host),
 		}
 		if cluster != "" {
@@ -721,12 +727,31 @@ func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyV
 	return append(attrs, attribute.String(key, value))
 }
 
+// boundedKeyLocked returns key while api has few match keys, and "" for a new
+// key past apiDepMaxKeysPerAPI: the call or entry is still counted under its
+// API name, and only loses the label that matches it across services.
+func (a *apiDepTracker) boundedKeyLocked(api [4]string, key string) string {
+	seen := a.keys[api]
+	if _, known := seen[key]; known || key == "" {
+		return key
+	}
+	if len(seen) >= apiDepMaxKeysPerAPI || (seen == nil && len(a.keys) >= apiDepMaxEntryKeys) {
+		return ""
+	}
+	if seen == nil {
+		seen = map[string]struct{}{}
+		a.keys[api] = seen
+	}
+	seen[key] = struct{}{}
+
+	return key
+}
+
 // recordPair counts one entry -> egress call. parented says how the call was
 // tied to its entry on the wire: "w3c" (parent span on the wire), "alias"
 // (joined through the trace id the app echoed in traceresponse), or "inferred"
 // (same trace id, no parent span). join says how the entry was chosen.
 func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
-	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, r.call.dstKey}
 	parented := "inferred"
 	switch {
 	case r.entry.viaAlias:
@@ -734,13 +759,15 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 	case r.call.parented:
 		parented = "w3c"
 	}
+	a.mu.Lock()
+	dstKey := a.boundedKeyLocked([4]string{"call", r.entry.api, r.entry.host, r.call.dstAPI}, r.call.dstKey)
+	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, dstKey}
 	labels := apiDepPairLabels{
 		entryAPI: r.entry.api, entryHost: r.entry.host,
-		dstAPI: r.call.dstAPI, dstKey: r.call.dstKey, serverAddr: r.call.serverAddr,
+		dstAPI: r.call.dstAPI, dstKey: dstKey, serverAddr: r.call.serverAddr,
 		parented: parented, join: r.join,
 		serverWorkload: r.call.server.workload, serverZone: r.call.server.zone,
 	}
-	a.mu.Lock()
 	instance := a.instance
 	if _, known := a.pairs[key]; !known {
 		if len(a.pairs) >= apiDepMaxPairs {
