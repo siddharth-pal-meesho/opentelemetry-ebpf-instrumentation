@@ -64,7 +64,14 @@ typedef struct call_protocol_args {
     // header scan reads it, to cover its whole window.
     u64 user_buf;
     u32 user_len;
-    u8 _pad3[4];
+    // Where the buffer sits in its TCP stream, for a scan that follows a
+    // request across buffers: the bytes the syscall carried, how many of them
+    // are readable at u_buf, and the sequence of the first one when seq_valid.
+    u32 total_len;
+    u32 readable_len;
+    u32 seq;
+    u8 seq_valid;
+    u8 _pad3[7];
 } call_protocol_args_t;
 
 static __always_inline void read_request_buf(http_info_t *info, const call_protocol_args_t *args) {

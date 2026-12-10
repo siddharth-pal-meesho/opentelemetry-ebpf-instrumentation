@@ -167,3 +167,27 @@ http1_host_read(http1_host_scan_t *scan, const unsigned char *src, u32 len) {
         http1_host_stop(scan, k_http1_host_limit);
     }
 }
+
+// http1_host_scanned records where the buffer just scanned ends in its TCP
+// stream. read_len of its total_len bytes were readable: a scan that goes on
+// past bytes it could not read would take another line for the Host header.
+static __always_inline void http1_host_scanned(
+    http1_host_scan_t *scan, u32 read_len, u32 total_len, u32 seq, u8 seq_valid) {
+    if (scan->phase == k_http1_host_done) {
+        return;
+    }
+    if (read_len < total_len) {
+        http1_host_stop(scan, k_http1_host_gap);
+        return;
+    }
+
+    scan->next_seq = seq + total_len;
+    scan->seq_valid = seq_valid;
+}
+
+// http1_host_continues says whether a buffer that starts at seq holds the
+// bytes right after the ones scanned so far.
+static __always_inline bool
+http1_host_continues(const http1_host_scan_t *scan, u32 seq, u8 seq_valid) {
+    return seq_valid && scan->seq_valid && seq == scan->next_seq;
+}

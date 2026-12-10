@@ -34,8 +34,9 @@ enum http1_host_result : u8 {
     k_http1_host_found,
     k_http1_host_absent,    // the header block ended without a Host header
     k_http1_host_too_long,  // the value does not fit host
-    k_http1_host_limit,     // no Host in the first k_http1_host_max_header_bytes
-    k_http1_host_unreadable // a read of the request failed
+    k_http1_host_limit,      // no Host in the first k_http1_host_max_header_bytes
+    k_http1_host_unreadable, // a read of the request failed
+    k_http1_host_gap         // bytes of the request went by unseen
 };
 
 typedef struct http1_host_scan {
@@ -49,7 +50,10 @@ typedef struct http1_host_scan {
     u8 value_end;
     unsigned char previous;
     unsigned char host[k_http1_host_max_len];
+    // TCP sequence the request's next buffer starts at, when seq_valid
+    u32 next_seq;
+    u8 seq_valid;
     // keeps http_info_t free of implicit padding (-Wpadded)
-    u8 _pad[4];
+    u8 _pad[7];
 } http1_host_scan_t;
 

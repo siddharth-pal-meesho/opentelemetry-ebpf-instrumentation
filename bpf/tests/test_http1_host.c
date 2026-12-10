@@ -223,6 +223,94 @@ static void test_short_block_reads_once(void) {
     expect_host(&state, "a.example");
 }
 
+enum { k_first_seq = 4000000000u }; // the sequence wraps within the request
+
+// feed hands the scan one buffer the way the tracer does: a request's first
+// buffer always, a later one only when it starts where the last one ended.
+static void feed(http1_host_scan_t *state,
+                 bool first,
+                 const unsigned char *buf,
+                 u32 read_len,
+                 u32 total_len,
+                 u32 seq,
+                 u8 seq_valid) {
+    if (!first) {
+        if (state->phase == k_http1_host_done) {
+            return;
+        }
+        if (!http1_host_continues(state, seq, seq_valid)) {
+            http1_host_stop(state, k_http1_host_gap);
+            return;
+        }
+    }
+    http1_host_read(state, buf, read_len);
+    http1_host_scanned(state, read_len, total_len, seq, seq_valid);
+}
+
+static void test_next_buffer_in_sequence_continues(void) {
+    const u32 len = request_with_host(600, "Host: a.example\r\n");
+    const u32 first_len = 300;
+
+    http1_host_scan_t state = {};
+    feed(&state, true, request, first_len, first_len, k_first_seq, 1);
+    assert(state.phase != k_http1_host_done);
+    feed(&state, false, request + first_len, len - first_len, len - first_len, k_first_seq + first_len, 1);
+    expect_host(&state, "a.example");
+}
+
+// A read the tracer never saw sits between the two buffers. The second one
+// starts mid-line and holds a Host line that is not the request's.
+static void test_missed_bytes_stop_the_scan(void) {
+    const u32 len = request_with_host(600, "Host: other.example\r\n");
+    const u32 first_len = 300;
+    const u32 missed = 1;
+
+    http1_host_scan_t state = {};
+    feed(&state, true, request, first_len, first_len, k_first_seq, 1);
+    feed(&state,
+         false,
+         request + first_len + missed,
+         len - first_len - missed,
+         len - first_len - missed,
+         k_first_seq + first_len + missed,
+         1);
+    assert(state.result == k_http1_host_gap);
+    assert(state.phase == k_http1_host_done);
+}
+
+// Only the head of the buffer is readable, as with the socket filter's
+// capture or a copy cut with no user buffer behind it.
+static void test_unreadable_tail_stops_the_scan(void) {
+    const u32 len = request_with_host(600, "Host: other.example\r\n");
+    const u32 readable = 256;
+
+    http1_host_scan_t state = {};
+    feed(&state, true, request, readable, len, k_first_seq, 1);
+    assert(state.result == k_http1_host_gap);
+
+    feed(&state, false, request + readable, len - readable, len - readable, k_first_seq + len, 1);
+    assert(state.result == k_http1_host_gap);
+}
+
+static void test_host_before_the_unreadable_tail_is_kept(void) {
+    const u32 len = request_with_host(0, "Host: a.example\r\n");
+    const u32 readable = 64;
+
+    http1_host_scan_t state = {};
+    feed(&state, true, request, readable, len, k_first_seq, 1);
+    expect_host(&state, "a.example");
+}
+
+static void test_no_sequence_never_continues(void) {
+    const u32 len = request_with_host(600, "Host: a.example\r\n");
+    const u32 first_len = 300;
+
+    http1_host_scan_t state = {};
+    feed(&state, true, request, first_len, first_len, 0, 0);
+    feed(&state, false, request + first_len, len - first_len, len - first_len, 0, 0);
+    assert(state.result == k_http1_host_gap);
+}
+
 int main(void) {
     test_host_in_first_bytes();
     test_host_past_the_copy();
@@ -237,6 +325,11 @@ int main(void) {
     test_scan_limit();
     test_failed_read();
     test_short_block_reads_once();
+    test_next_buffer_in_sequence_continues();
+    test_missed_bytes_stop_the_scan();
+    test_unreadable_tail_stops_the_scan();
+    test_host_before_the_unreadable_tail_is_kept();
+    test_no_sequence_never_continues();
     printf("test_http1_host: all passed\n");
     return 0;
 }

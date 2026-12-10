@@ -51,7 +51,7 @@ static __always_inline void continue_http1_host_scan(call_protocol_args_t *args,
         return;
     }
 
-    scan_http1_request_host(info, args);
+    continue_http1_request_host_scan(info, args);
 }
 
 static __always_inline int handle_buf_with_args(void *ctx, bool use_bpf_loop) {

@@ -518,16 +518,20 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         if (size > 0) {
             if (!ssl) {
                 unsigned char *buf = iovec_memory();
-                // Meesho fork: the request past the copy, for the HTTP/1 Host scan.
-                const void *send_user_buf = NULL;
-                u32 send_user_len = 0;
+                // Meesho fork: where this write sits in the stream, and the
+                // request past the copy, for the HTTP/1 Host scan.
+                buf_extent_t extent = {
+                    .total_len = (u32)size,
+                    .seq = BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
+                    .seq_valid = 1,
+                };
                 if (buf) {
                     const size_t avail = size;
 
                     size = read_msghdr_buf(msg, buf, size);
+                    extent.readable_len = (u32)size;
                     if (size > 0 && (size_t)size < avail) {
-                        send_user_buf = msghdr_user_buf(msg);
-                        send_user_len = (u32)avail;
+                        extent.user_buf = msghdr_user_buf(msg);
                     }
 
                     // A memory BIO stack reaches the socket from the event
@@ -620,16 +624,15 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
 
                         bpf_map_delete_elem(&msg_buffers, &e_key);
                         // Logically last for !ssl.
-                        handle_user_buf_with_connection(ctx,
-                                                        &s_args.p_conn,
-                                                        buf,
-                                                        size,
-                                                        send_user_buf,
-                                                        send_user_len,
-                                                        NO_SSL,
-                                                        TCP_SEND,
-                                                        orig_dport,
-                                                        sk);
+                        handle_buf_extent_with_connection(ctx,
+                                                          &s_args.p_conn,
+                                                          buf,
+                                                          size,
+                                                          &extent,
+                                                          NO_SSL,
+                                                          TCP_SEND,
+                                                          orig_dport,
+                                                          sk);
                     }
                 }
                 bpf_map_delete_elem(&msg_buffers, &e_key);
@@ -1151,6 +1154,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     }
 
     unsigned char *buf = 0;
+    bool from_backup = false;
     const void *user_buf = NULL;
     const u32 received_len = copied_len;
     if (args) {
@@ -1190,6 +1194,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
             backup_buffer_t *backup = bpf_map_lookup_elem(&sock_filter_buffers, &info.conn);
             if (backup) {
                 buf = backup->buf;
+                from_backup = true;
                 bpf_dbg_printk("found backup buf=%llx", buf);
                 // delete right away to avoid duplicate responses. If a sendmsg needs this buffer
                 // they've already set it up, since sendmsg buffers are captured between the probe/retprobe.
@@ -1216,17 +1221,29 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
 
             if (buf && copied_len) {
                 bpf_map_delete_elem(&active_recv_args, &id);
+
+                // Meesho fork: the socket filter's capture is neither the whole
+                // read nor known to follow the previous one.
+                const u32 readable_len =
+                    from_backup ? min(received_len, (u32)k_backup_buffer_len) : (u32)copied_len;
+                const u32 end_seq = BPF_CORE_READ((struct tcp_sock *)sock_ptr, copied_seq);
+                const buf_extent_t extent = {
+                    .user_buf = user_buf,
+                    .total_len = received_len,
+                    .readable_len = readable_len,
+                    .seq = end_seq - received_len,
+                    .seq_valid = !from_backup,
+                };
                 // doesn't return must be logically last statement
-                handle_user_buf_with_connection(ctx,
-                                                &info,
-                                                buf,
-                                                copied_len,
-                                                user_buf,
-                                                received_len,
-                                                NO_SSL,
-                                                TCP_RECV,
-                                                orig_dport,
-                                                (struct sock *)sock_ptr);
+                handle_buf_extent_with_connection(ctx,
+                                                  &info,
+                                                  buf,
+                                                  copied_len,
+                                                  &extent,
+                                                  NO_SSL,
+                                                  TCP_RECV,
+                                                  orig_dport,
+                                                  (struct sock *)sock_ptr);
             }
         } else {
             bpf_dbg_printk("identified SSL connection, ignoring: [%llx]...", *ssl);
