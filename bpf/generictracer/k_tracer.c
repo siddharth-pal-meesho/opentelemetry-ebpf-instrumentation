@@ -518,20 +518,14 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         if (size > 0) {
             if (!ssl) {
                 unsigned char *buf = iovec_memory();
-                // Meesho fork: where this write sits in the stream, and the
-                // request past the copy, for the HTTP/1 Host scan.
-                buf_extent_t extent = {
-                    .total_len = (u32)size,
-                    .seq = BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
-                    .seq_valid = 1,
-                };
+                // Meesho fork: the request past the copy, for the HTTP/1 Host scan.
+                const void *send_user_buf = NULL;
                 if (buf) {
                     const size_t avail = size;
 
                     size = read_msghdr_buf(msg, buf, size);
-                    extent.readable_len = (u32)size;
                     if (size > 0 && (size_t)size < avail) {
-                        extent.user_buf = msghdr_user_buf(msg);
+                        send_user_buf = msghdr_user_buf(msg);
                     }
 
                     // A memory BIO stack reaches the socket from the event
@@ -624,15 +618,22 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
 
                         bpf_map_delete_elem(&msg_buffers, &e_key);
                         // Logically last for !ssl.
-                        handle_buf_extent_with_connection(ctx,
-                                                          &s_args.p_conn,
-                                                          buf,
-                                                          size,
-                                                          &extent,
-                                                          NO_SSL,
-                                                          TCP_SEND,
-                                                          orig_dport,
-                                                          sk);
+                        // write_seq is where this write starts in the stream:
+                        // the probe runs before tcp_sendmsg queues it.
+                        handle_stream_buf_with_connection(
+                            ctx,
+                            &s_args.p_conn,
+                            buf,
+                            size,
+                            send_user_buf,
+                            (u32)s_args.size,
+                            (u32)size,
+                            BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
+                            1,
+                            NO_SSL,
+                            TCP_SEND,
+                            orig_dport,
+                            sk);
                     }
                 }
                 bpf_map_delete_elem(&msg_buffers, &e_key);
@@ -1226,20 +1227,18 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
                 // read nor known to follow the previous one.
                 const u32 readable_len =
                     from_backup ? min(received_len, (u32)k_backup_buffer_len) : (u32)copied_len;
+                // copied_seq is where this read ended in the stream.
                 const u32 end_seq = BPF_CORE_READ((struct tcp_sock *)sock_ptr, copied_seq);
-                const buf_extent_t extent = {
-                    .user_buf = user_buf,
-                    .total_len = received_len,
-                    .readable_len = readable_len,
-                    .seq = end_seq - received_len,
-                    .seq_valid = !from_backup,
-                };
                 // doesn't return must be logically last statement
-                handle_buf_extent_with_connection(ctx,
+                handle_stream_buf_with_connection(ctx,
                                                   &info,
                                                   buf,
                                                   copied_len,
-                                                  &extent,
+                                                  user_buf,
+                                                  received_len,
+                                                  readable_len,
+                                                  end_seq - received_len,
+                                                  !from_backup,
                                                   NO_SSL,
                                                   TCP_RECV,
                                                   orig_dport,

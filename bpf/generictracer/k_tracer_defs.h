@@ -87,21 +87,22 @@ static __always_inline call_protocol_args_t *make_protocol_args(const pid_connec
     return args;
 }
 
-// Where a buffer sits in its connection's byte stream.
-typedef struct buf_extent {
-    const void *user_buf; // the user buffer u_buf holds a truncated copy of, or NULL
-    u32 total_len;        // bytes the syscall carried
-    u32 readable_len;     // bytes readable at u_buf
-    u32 seq;              // TCP sequence of the first byte, when seq_valid
-    u8 seq_valid;
-    u8 _pad[3];
-} buf_extent_t;
-
-static __always_inline void handle_buf_extent_with_connection(void *ctx,
+// Hands a buffer to the protocol parsers together with where it sits in its
+// connection's byte stream:
+//   - user_buf: the user buffer u_buf holds a truncated copy of, or NULL;
+//   - total_len: the bytes the syscall carried;
+//   - readable_len: the bytes readable at u_buf;
+//   - seq: the TCP sequence of the first byte, when seq_valid.
+// Scalars and not a struct: the tcp_sendmsg probe has no stack left for one.
+static __always_inline void handle_stream_buf_with_connection(void *ctx,
                                                               pid_connection_info_t *pid_conn,
                                                               void *u_buf,
                                                               int bytes_len,
-                                                              const buf_extent_t *extent,
+                                                              const void *user_buf,
+                                                              u32 total_len,
+                                                              u32 readable_len,
+                                                              u32 seq,
+                                                              u8 seq_valid,
                                                               u8 ssl,
                                                               u8 direction,
                                                               u16 orig_dport,
@@ -119,14 +120,14 @@ static __always_inline void handle_buf_extent_with_connection(void *ctx,
         return;
     }
 
-    if (extent->user_buf && extent->total_len > (u32)bytes_len) {
-        args->user_buf = (u64)extent->user_buf;
-        args->user_len = extent->total_len;
+    if (user_buf && total_len > (u32)bytes_len) {
+        args->user_buf = (u64)user_buf;
+        args->user_len = total_len;
     }
-    args->total_len = extent->total_len;
-    args->readable_len = extent->readable_len;
-    args->seq = extent->seq;
-    args->seq_valid = extent->seq_valid;
+    args->total_len = total_len;
+    args->readable_len = readable_len;
+    args->seq = seq;
+    args->seq_valid = seq_valid;
 
     preempt_guarded_tail_call(ctx, &jump_table, k_tail_handle_buf_with_args);
 }
@@ -139,10 +140,19 @@ static __always_inline void handle_buf_with_connection(void *ctx,
                                                        u8 direction,
                                                        u16 orig_dport,
                                                        struct sock *sk) {
-    const buf_extent_t extent = {.total_len = (u32)bytes_len, .readable_len = (u32)bytes_len};
-
-    handle_buf_extent_with_connection(
-        ctx, pid_conn, u_buf, bytes_len, &extent, ssl, direction, orig_dport, sk);
+    handle_stream_buf_with_connection(ctx,
+                                      pid_conn,
+                                      u_buf,
+                                      bytes_len,
+                                      NULL,
+                                      (u32)bytes_len,
+                                      (u32)bytes_len,
+                                      0,
+                                      0,
+                                      ssl,
+                                      direction,
+                                      orig_dport,
+                                      sk);
 }
 
 // For the socket filter's capture, which holds only the first
@@ -154,13 +164,19 @@ static __always_inline void handle_backup_buf_with_connection(void *ctx,
                                                               u8 direction,
                                                               u16 orig_dport,
                                                               struct sock *sk) {
-    const buf_extent_t extent = {
-        .total_len = (u32)bytes_len,
-        .readable_len = min((u32)bytes_len, (u32)k_backup_buffer_len),
-    };
-
-    handle_buf_extent_with_connection(
-        ctx, pid_conn, backup->buf, bytes_len, &extent, NO_SSL, direction, orig_dport, sk);
+    handle_stream_buf_with_connection(ctx,
+                                      pid_conn,
+                                      backup->buf,
+                                      bytes_len,
+                                      NULL,
+                                      (u32)bytes_len,
+                                      min((u32)bytes_len, (u32)k_backup_buffer_len),
+                                      0,
+                                      0,
+                                      NO_SSL,
+                                      direction,
+                                      orig_dport,
+                                      sk);
 }
 
 static __always_inline void handle_light_weight_thread_buf(void *ctx,
