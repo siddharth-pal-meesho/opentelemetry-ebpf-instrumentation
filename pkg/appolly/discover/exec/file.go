@@ -179,7 +179,10 @@ func (fi *FileInfo) ServiceAttrs() svc.Attrs {
 
 	out := fi.service
 	out.Metadata = maps.Clone(fi.service.Metadata)
-	out.EnvVars = maps.Clone(fi.service.EnvVars)
+	// EnvVars is shared, not cloned: it is only ever replaced wholesale under
+	// lock (ApplyEnvVariables) and never mutated in place by any reader.
+	// ServiceAttrs is called once per span, so cloning here dominated the
+	// process heap (a full env-map copy attached to every in-flight span).
 
 	// no need to clone the other fields as they are immutable
 	return out
@@ -243,6 +246,22 @@ func (fi *FileInfo) SetHarvestedRoutes(m route.Matcher) {
 	fi.mu.Lock()
 	defer fi.mu.Unlock()
 	fi.service.HarvestedRouteMatcher = m
+}
+
+// SetCatalogRoutes is called by the route catalog client whenever the
+// service's list is loaded, changed or removed (nil).
+func (fi *FileInfo) SetCatalogRoutes(m route.Matcher) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.service.CatalogRouteMatcher = m
+}
+
+// SetCatalogHosts is called by the route catalog client when the process is
+// followed: the host lookup of its pod's env, or nil without one.
+func (fi *FileInfo) SetCatalogHosts(h route.HostMatcher) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.service.CatalogHostMatcher = h
 }
 
 func (fi *FileInfo) SetMetadata(m map[attr.Name]string) {

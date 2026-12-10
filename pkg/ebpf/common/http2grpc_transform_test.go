@@ -663,16 +663,16 @@ func TestDynamicTableUpdates(t *testing.T) {
 	assert.Equal(t, "POST", s.Method)
 	assert.Equal(t, "/pouteguide.RouteGuide/GetFeature", s.Path) // this value is the same I just changed the first character from r to p
 
-	// indexed version of newPathInput
-	// if we cached a new pair nextIndex + 128 is the high bit encoded next index which should be in the dynamic table
-	// however we mark the decoder as invalid and it shouldn't resolve to anything for :path
+	// indexed version of newPathInput: the unknown indices reset table tracking, and
+	// newPathInput's insertions came after that gap, so they are exactly the peer's
+	// newest entries — index 195 is newPathInput's :path and must resolve to it
 	indexedNewPath := []byte{0, 0, 8, 1, 4, 0, 0, 0, 3, 195, 194, 131, 134, 193, 192, 191, byte(nextIndex + 128), 0, 0, 4, 8, 0, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 5, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 84}
 
 	info = makeBPFHTTP2InfoNewRequest(indexedNewPath, rinput, 1024)
 	s, ignore, _ = http2FromBuffers(parseContext, &info)
 	assert.False(t, ignore)
 	assert.Equal(t, "POST", s.Method)
-	assert.Equal(t, "*", s.Path) // this value is the same I just changed the first character from r to p
+	assert.Equal(t, "/pouteguide.RouteGuide/GetFeature", s.Path)
 }
 
 func makeBPFHTTP2Info(buf, rbuf []byte, length int) BPFHTTP2Info {
@@ -990,7 +990,7 @@ func observeH2Headers(t *testing.T, parseContext *EBPFParseContext, event BPFHTT
 	if wireLen := headerBlockWireLen(buf); wireLen > 0 {
 		event.Len = int32(wireLen)
 	}
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event, nil))
 }
 
 func headerBlockWireLen(buf []byte) int {
@@ -1112,7 +1112,7 @@ func TestCoalescedDataDoesNotPoisonHeaderState(t *testing.T) {
 	coalesced := append(append([]byte(nil), firstFrame...), dataFrame...)
 	first := h2Event(coalesced, nil, 810, 1)
 	first.Flags = EventTypeKHTTP2RequestHeaders
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first, nil))
 	require.Equal(t, pathA, completeH2(t, parseContext, first).Path)
 
 	second := h2Event(enc.frame(t, requestFields(pathA, "00-06f46c3e09e28ec908c07d784c0bd10c-de2edfcb452449bf-01")), nil, 810, 3)
@@ -1237,8 +1237,9 @@ func TestResponseContinuationAdvancesDecoder(t *testing.T) {
 	require.Equal(t, 7, completeH2(t, parseContext, event).Status)
 }
 
-// A truncated block may still yield literals captured before the cut, but its
-// missing table mutations make later dynamic indexes unsafe.
+// A truncated block still yields the literals captured before the cut. On a
+// connection seen from its start, the next request realigns on its :authority,
+// so its indexed :path reads too: here a client that sends :path first.
 func TestOversizedHeadersBlockStillResolves(t *testing.T) {
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 	enc := &h2ConnEncoder{}
@@ -1256,7 +1257,9 @@ func TestOversizedHeadersBlockStillResolves(t *testing.T) {
 
 	next := h2Event(enc.frame(t, requestFields(pathA, "00-06f46c3e09e28ec908c07d784c0bd10c-de2edfcb452449bf-01")), nil, 1024, 3)
 	observeH2Headers(t, parseContext, next, EventTypeKHTTP2RequestHeaders)
-	require.Equal(t, "*", completeH2(t, parseContext, next).Path)
+	span = completeH2(t, parseContext, next)
+	require.Equal(t, pathA, span.Path)
+	require.Equal(t, "ipservice.ipservice.svc.cluster.local:9090", span.RequestAuthority)
 }
 
 // When a stream ends on a DATA frame, its response capture starts at that frame,
@@ -1399,4 +1402,115 @@ func mustLRU(t *testing.T, size int) *lru.Cache[uint64, *h2Connection] {
 	cache, err := lru.New[uint64, *h2Connection](size)
 	require.NoError(t, err)
 	return cache
+}
+
+func TestH2RequestIsGRPC(t *testing.T) {
+	tests := []struct {
+		name, method, path, contentType string
+		responseGRPC, plaintext         bool
+		want                            bool
+	}{
+		{name: "grpc content type", method: "POST", path: pathA, contentType: "application/grpc", want: true},
+		{name: "grpc+proto content type", method: "POST", path: pathA, contentType: "application/grpc+proto", want: true},
+		{name: "grpc-status in response", method: "POST", path: "/x", responseGRPC: true, want: true},
+		{name: "proxied GET, no content type, plaintext", method: "GET", path: "/api/v1/supplier/config", plaintext: true, want: false},
+		{name: "GET shaped like a gRPC path is still HTTP", method: "GET", path: pathA, plaintext: true, want: false},
+		{name: "DELETE, no content type", method: "DELETE", path: "/api/v1/items/7", plaintext: true, want: false},
+		{name: "POST with JSON", method: "POST", path: "/api/v1/login", contentType: "application/json", plaintext: true, want: false},
+		{name: "POST to a REST path, no content type", method: "POST", path: "/api/v1/login/now", plaintext: true, want: false},
+		{name: "POST to a gRPC path, no content type, plaintext", method: "POST", path: pathA, plaintext: true, want: true},
+		{name: "POST to a gRPC path over TLS, no content type", method: "POST", path: pathA, want: false},
+		{name: "unreadable request, plaintext", path: "*", plaintext: true, want: true},
+		{name: "unreadable path, readable GET", method: "GET", path: "*", plaintext: true, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, h2RequestIsGRPC(tt.method, tt.path, tt.contentType, tt.responseGRPC, tt.plaintext))
+		})
+	}
+}
+
+// A proxy (Envoy) forwards GETs to its backends over plaintext HTTP/2: no
+// content-type, no grpc-status. The span is HTTP, named after the method, not
+// an unnamed "grpc" call.
+func TestProxiedPlaintextH2GetIsHTTP(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	respEnc := &h2ConnEncoder{}
+	respEnc.enc = hpack.NewEncoder(&respEnc.buf)
+
+	req := enc.frame(t, []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":path", Value: "/api/v1/supplier/config?x=1"},
+		{Name: ":authority", Value: "config-manager.stg.meesho.int"},
+		{Name: "x-request-id", Value: "7b1c"},
+		{Name: "traceparent", Value: "00-001f6ca4dd49f899e999ea3a7c0f1dab-9e5179d7828a4f85-00"},
+	})
+	resp := respEnc.frame(t, []hpack.HeaderField{
+		{Name: ":status", Value: "200"},
+		{Name: "content-type", Value: "application/json"},
+	})
+	event := h2Event(req, resp, 820, 1)
+	event.Type = uint8(request.EventTypeHTTPClient)
+	require.Zero(t, event.Ssl)
+
+	observeH2Headers(t, parseContext, event, EventTypeKHTTP2RequestHeaders)
+	observeH2Headers(t, parseContext, event, EventTypeKHTTP2ResponseHeaders)
+	span := completeH2(t, parseContext, event)
+
+	assert.Equal(t, request.EventTypeHTTPClient, span.Type)
+	assert.Equal(t, "GET", span.TraceName()[:3])
+	assert.Equal(t, "GET", span.Method)
+	assert.Equal(t, "/api/v1/supplier/config", span.Path)
+	assert.Equal(t, 200, span.Status)
+}
+
+// The same connection shape with a real gRPC call stays gRPC.
+func TestPlaintextH2GRPCCallStaysGRPC(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	event := h2Event(enc.frame(t, requestFields(pathA, "00-001f6ca4dd49f899e999ea3a7c0f1dab-9e5179d7828a4f85-01")), nil, 821, 1)
+	event.Type = uint8(request.EventTypeHTTPClient)
+
+	observeH2Headers(t, parseContext, event, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, event)
+
+	assert.Equal(t, request.EventTypeGRPCClient, span.Type)
+	assert.Equal(t, pathA, span.Path)
+}
+
+// One upstream connection carries a gRPC call and then a plain GET (Envoy
+// multiplexes every route to a backend on one connection): the GET stays HTTP.
+func TestPlainGetAfterGRPCOnSameConnectionIsHTTP(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	respEnc := &h2ConnEncoder{}
+	respEnc.enc = hpack.NewEncoder(&respEnc.buf)
+
+	grpcCall := h2Event(enc.frame(t, requestFields(pathA, "00-001f6ca4dd49f899e999ea3a7c0f1dab-9e5179d7828a4f85-01")),
+		respEnc.frame(t, []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "content-type", Value: "application/grpc"}, {Name: "grpc-status", Value: "0"}}), 830, 1)
+	grpcCall.Type = uint8(request.EventTypeHTTPClient)
+	observeH2Headers(t, parseContext, grpcCall, EventTypeKHTTP2RequestHeaders)
+	observeH2Headers(t, parseContext, grpcCall, EventTypeKHTTP2ResponseHeaders)
+	require.Equal(t, request.EventTypeGRPCClient, completeH2(t, parseContext, grpcCall).Type)
+
+	get := h2Event(enc.frame(t, []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":path", Value: "/edgetest/17"},
+		{Name: ":authority", Value: "authority-proxy:10000"},
+	}), respEnc.frame(t, []hpack.HeaderField{{Name: ":status", Value: "200"}}), 830, 3)
+	get.Type = uint8(request.EventTypeHTTPClient)
+	get.HpackFlags = 0 // same connection, tables in sync
+	observeH2Headers(t, parseContext, get, EventTypeKHTTP2RequestHeaders)
+	observeH2Headers(t, parseContext, get, EventTypeKHTTP2ResponseHeaders)
+	span := completeH2(t, parseContext, get)
+
+	assert.Equal(t, request.EventTypeHTTPClient, span.Type)
+	assert.Equal(t, "GET", span.Method)
+	assert.Equal(t, "/edgetest/17", span.Path)
 }

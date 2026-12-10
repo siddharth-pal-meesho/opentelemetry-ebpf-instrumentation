@@ -481,7 +481,7 @@ type http2BurstClient struct {
 	nextStreamID uint32
 }
 
-// TLS only: h2c skips net/http's serverHandler, where OBI starts Go server spans
+// TLS: the h2c server on 7374 has its own test, TestH2CServerSpans in pkg/internal/ebpf/gotracer
 func dialHTTP2Burst(t *testing.T, addr string) *http2BurstClient {
 	conn, err := tls.Dial("tcp", addr, &tls.Config{
 		InsecureSkipVerify: true,

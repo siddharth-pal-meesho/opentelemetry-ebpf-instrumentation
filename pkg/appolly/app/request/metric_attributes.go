@@ -265,17 +265,46 @@ func HostFromSchemeHost(span *Span) string {
 // HTTPClientHost returns the host an HTTP client request was sent to, as the
 // request named it: the Host header keeps a non-default port.
 func HTTPClientHost(span *Span) string {
+	// The :authority pseudo-header names the logical destination the caller
+	// dialed. Prefer it over the connection peer, which through a proxy is the
+	// proxy, not the server (Meesho fork: authority-precedence patch).
+	if span.RequestAuthority != "" {
+		return span.RequestAuthority
+	}
+
 	if host := HostFromSchemeHost(span); host != "" {
 		return host
 	}
 
-	return HostAsServer(span)
+	return DialedAddr(span)
+}
+
+// DialedAddr is the address a client call connected to, for a call whose host
+// was not on the wire. Meesho fork: never a name looked up for the address.
+// Behind CoreDNS rewrites and CNAMEs, a Kubernetes Service or reverse-DNS name
+// for the address names the proxy, or another hostname that shares it.
+func DialedAddr(span *Span) string {
+	return span.Host
 }
 
 // HTTPClientServerAddr returns the server.address of an HTTP client request,
 // which semconv defines without the port.
 func HTTPClientServerAddr(span *Span) string {
 	return HostWithoutPort(HTTPClientHost(span))
+}
+
+// GRPCServerAddr names a gRPC span's server: the :authority the client dialed
+// when captured, else the connection-derived host. Through a proxy the
+// connection peer is the proxy, so the dialed authority is the truthful
+// destination (Meesho fork: authority-precedence patch).
+func GRPCServerAddr(span *Span) string {
+	if span.RequestAuthority != "" {
+		return HostWithoutPort(span.RequestAuthority)
+	}
+	if span.IsClientSpan() {
+		return DialedAddr(span)
+	}
+	return HostAsServer(span)
 }
 
 // HostWithoutPort strips the port, and the brackets of an IPv6 literal, from a

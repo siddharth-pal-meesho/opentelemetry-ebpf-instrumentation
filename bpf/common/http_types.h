@@ -64,7 +64,14 @@ typedef struct call_protocol_args {
     // header scan reads it, to cover its whole window.
     u64 user_buf;
     u32 user_len;
-    u8 _pad3[4];
+    // Where the buffer sits in its TCP stream, for a scan that follows a
+    // request across buffers: the bytes the syscall carried, how many of them
+    // are readable at u_buf, and the sequence of the first one when seq_valid.
+    u32 total_len;
+    u32 readable_len;
+    u32 seq;
+    u8 seq_valid;
+    u8 _pad3[7];
 } call_protocol_args_t;
 
 static __always_inline void read_request_buf(http_info_t *info, const call_protocol_args_t *args) {
@@ -111,7 +118,11 @@ typedef struct http2_grpc_request {
     int len;
     u32 stream_id;
     u8 hpack_flags;
-    u8 _pad1[3];
+    // generation of the connection's HPACK poisoning when this event was made:
+    // userspace restarts its table tracking when it changes
+    u8 req_hpack_gen;
+    u8 resp_hpack_gen;
+    u8 _pad1;
     // we need this to filter traces from unsolicited processes that share the executable
     // with other instrumented processes
     pid_info_t pid;

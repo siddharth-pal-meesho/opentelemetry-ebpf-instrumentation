@@ -87,6 +87,7 @@ func httpInfoToSpanLegacy(info *HTTPInfo) request.Span {
 		TraceID:           info.Tp.TraceId,
 		SpanID:            info.Tp.SpanId,
 		ParentSpanID:      info.Tp.ParentId,
+		AliasTraceID:      info.AliasTraceId,
 		ParentConditional: info.ParentStatus == parentStatusConditional,
 		TraceFlags:        info.Tp.Flags,
 		Pid: request.PidInfo{
@@ -173,6 +174,9 @@ func httpRequestResponseToSpan(parseCtx *EBPFParseContext, event *BPFHTTPInfo, r
 
 	reqType := request.EventType(event.Type)
 	headerHost := req.Host
+	if headerHost == "" {
+		headerHost = kernelHost(event)
+	}
 	if headerHost == "" && reqType == request.EventTypeHTTPClient {
 		headerHost, _ = httpHostFromBuf(event.Buf[:])
 	}
@@ -198,6 +202,7 @@ func httpRequestResponseToSpan(parseCtx *EBPFParseContext, event *BPFHTTPInfo, r
 		TraceID:           event.Tp.TraceId,
 		SpanID:            event.Tp.SpanId,
 		ParentSpanID:      event.Tp.ParentId,
+		AliasTraceID:      event.AliasTraceId,
 		ParentConditional: event.ParentStatus == parentStatusConditional,
 		TraceFlags:        event.Tp.Flags,
 		Pid: request.PidInfo{
@@ -661,6 +666,9 @@ func httpRequestToSpan(event *BPFHTTPInfo, requestBuffer *largebuf.LargeBuffer) 
 	}
 
 	result.HeaderHost = bufHost
+	if host := kernelHost(event); host != "" {
+		result.HeaderHost = host
+	}
 
 	return httpInfoToSpanLegacy(&result)
 }
@@ -742,4 +750,18 @@ func httpHostFromBuf(req []byte) (string, int) {
 	port, _ := strconv.Atoi(portStr)
 
 	return host, port
+}
+
+// http1HostFound mirrors k_http1_host_found in bpf/common/http1_host_types.h.
+const http1HostFound = 1
+
+// kernelHost is the Host header the kernel read from the whole request header
+// block, when it found one. Meesho fork: the request copy in Buf holds only the
+// first bytes, and clients that write their own headers first push Host past it.
+func kernelHost(event *BPFHTTPInfo) string {
+	scan := &event.HostScan
+	if scan.Result != http1HostFound || int(scan.ValueLength) > len(scan.Host) {
+		return ""
+	}
+	return string(scan.Host[:scan.ValueLength])
 }

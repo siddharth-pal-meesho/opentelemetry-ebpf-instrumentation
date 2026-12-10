@@ -8,6 +8,7 @@
 #include <common/connection_info.h>
 #include <common/event_defs.h>
 #include <common/event_source.h>
+#include <common/http1_host_types.h>
 #include <common/protocol_defs.h>
 #include <common/tp_info.h>
 
@@ -71,6 +72,10 @@ typedef struct http_info {
     u32 lb_req_bytes;
     u32 lb_res_bytes;
     u16 status;
+    // Meesho fork (alias patch): trace id the app's own instrumentation echoed
+    // in a traceresponse response header, when it differs from tp.trace_id.
+    // The span keeps its own trace; userspace joins under both ids.
+    unsigned char alias_trace_id[TRACE_ID_SIZE_BYTES];
     unsigned char buf[FULL_BUF_SIZE];
     u8 has_large_buffers;
     u8 direction;
@@ -78,6 +83,8 @@ typedef struct http_info {
     enum parent_status parent_status;
     enum event_source_type event_source;
     u8 response_observation;
+    // Meesho fork: the request's Host header, read past buf (common/http1_host.h).
+    http1_host_scan_t host_scan;
 } http_info_t;
 
 static __always_inline bool still_responding(const http_info_t *info) {

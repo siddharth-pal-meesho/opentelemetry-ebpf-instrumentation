@@ -137,6 +137,9 @@ var DefaultConfig = Config{
 		TCBackend:                 config.TCBackendAuto,
 		DNSRequestTimeout:         5 * time.Second,
 		ContextPropagation:        config.ContextPropagationDisabled,
+		// Meesho fork: counting what a cut block hides can give a request
+		// another request's :authority. Whole blocks never do.
+		HTTP2WholeHeaderBlocks: true,
 		RedisDBCache: config.RedisDBCacheConfig{
 			Enabled: false,
 			MaxSize: 1000,

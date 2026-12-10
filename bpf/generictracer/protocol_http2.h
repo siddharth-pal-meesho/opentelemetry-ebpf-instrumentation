@@ -8,7 +8,9 @@
 
 #include <common/globals.h>
 #include <common/h2_defs.h>
+#include <common/h2_header_block.h>
 #include <common/iov_iter.h>
+#include <common/large_buffers.h>
 #include <common/preempt_guard.h>
 #include <common/scratch_mem.h>
 #include <common/http_buf_size.h>
@@ -43,13 +45,17 @@ enum {
     h2_hpack_new_connection = 0x4,
 };
 
+// a header event and the block it carries are built in the large buffer scratch
+_Static_assert(sizeof(http2_grpc_request_t) + k_h2_header_block_max <= k_large_buf_max_size,
+               "a header event with its block must fit the large buffer scratch");
+
 // decoder scratch buffers, kept off the BPF stack
 SCRATCH_MEM_SIZED(h2_tp_huff_win, k_h2_tp_huff_window)
 SCRATCH_MEM_SIZED(h2_tp_huff_out, k_hpack_value_len_tp)
 
 // a cut frame being saved, and the read it continues into
 SCRATCH_MEM_TYPED(h2_cut_frame, h2_cut_frame_t)
-SCRATCH_MEM_SIZED(h2_joined, k_kprobes_http2_buf_size + k_iovec_max_len)
+SCRATCH_MEM_SIZED(h2_joined, k_h2_cut_keep_len + k_iovec_max_len)
 
 static __always_inline grpc_frames_ctx_t *grpc_ctx() {
     return bpf_map_lookup_elem(&grpc_frames_ctx_mem, &(int){0});
@@ -123,6 +129,20 @@ static __always_inline u32 h2_hpack_window(const http2_grpc_request_t *h2g_info,
     return raw_len > skip ? raw_len - skip : 0;
 }
 
+// poisoning generations skip 0, which means never poisoned
+static __always_inline u8 h2_next_hpack_gen(const u8 gen) {
+    return gen == (u8)~0 ? 1 : gen + 1;
+}
+
+// copies the connection's poisoning state into an event
+static __always_inline void h2_set_hpack_state(http2_grpc_request_t *ev,
+                                               const http2_conn_info_data_t *conn) {
+    ev->hpack_flags = ((conn->req_hpack_poisoned != 0) * h2_hpack_req_unreliable) |
+                      ((conn->resp_hpack_poisoned != 0) * h2_hpack_resp_unreliable);
+    ev->req_hpack_gen = conn->req_hpack_poisoned;
+    ev->resp_hpack_gen = conn->resp_hpack_poisoned;
+}
+
 static __always_inline void
 http2_poison_hpack(http2_conn_stream_t *stream, http2_grpc_request_t *info, u8 flags) {
     http2_conn_info_data_t *conn =
@@ -130,32 +150,51 @@ http2_poison_hpack(http2_conn_stream_t *stream, http2_grpc_request_t *info, u8 f
     http2_grpc_request_t *stored = bpf_map_lookup_elem(&ongoing_http2_grpc, stream);
     if (flags & h2_hpack_req_unreliable) {
         if (conn) {
-            conn->req_hpack_poisoned = 1;
+            conn->req_hpack_poisoned = h2_next_hpack_gen(conn->req_hpack_poisoned);
         }
         if (info) {
             info->hpack_flags |= h2_hpack_req_unreliable;
+            info->req_hpack_gen = conn ? conn->req_hpack_poisoned : 0;
         }
         if (stored) {
             stored->hpack_flags |= h2_hpack_req_unreliable;
+            stored->req_hpack_gen = conn ? conn->req_hpack_poisoned : 0;
         }
     }
     if (flags & h2_hpack_resp_unreliable) {
         if (conn) {
-            conn->resp_hpack_poisoned = 1;
+            conn->resp_hpack_poisoned = h2_next_hpack_gen(conn->resp_hpack_poisoned);
         }
         if (info) {
             info->hpack_flags |= h2_hpack_resp_unreliable;
+            info->resp_hpack_gen = conn ? conn->resp_hpack_poisoned : 0;
         }
         if (stored) {
             stored->hpack_flags |= h2_hpack_resp_unreliable;
+            stored->resp_hpack_gen = conn ? conn->resp_hpack_poisoned : 0;
         }
     }
 }
 
-static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
-                                                 const frame_header_t *frame,
-                                                 u8 event_type) {
-    http2_grpc_request_t *event = events_ringbuf_reserve(sizeof(http2_grpc_request_t), 0);
+// Reads a response capture in halves: past the end of the user buffer a fault
+// then loses only the second half, not the frame the first half holds.
+static __always_inline void h2_read_ret_data(unsigned char *dst, const void *src) {
+    enum { k_half = k_kprobes_http2_ret_buf_size / 2 };
+    bpf_probe_read(dst, k_half, src);
+    bpf_probe_read(dst + k_half, k_half, (const unsigned char *)src + k_half);
+}
+
+// The header block a HEADERS frame opens goes to userspace in a header event.
+// The event's inline capture holds the start of the block. When the block does
+// not fit there, the event record continues past the fixed struct with the
+// block itself from the frame header on, sized by h2_header_block_append_len.
+// Returns how many bytes from the frame header on the event holds, 0 when it
+// was not sent.
+static __always_inline u32 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
+                                                  const frame_header_t *frame,
+                                                  u8 event_type) {
+    // the scratch is free here: its other users fill and send it within one program
+    http2_grpc_request_t *event = (http2_grpc_request_t *)tcp_large_buffers_mem();
     if (!event) {
         return 0;
     }
@@ -176,25 +215,50 @@ static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
     http2_conn_info_data_t *conn =
         bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->stream.pid_conn);
     event->new_conn_id = conn ? conn->id : 0;
+    u8 first_block = 0;
     if (conn) {
-        event->hpack_flags = (conn->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                             (conn->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+        h2_set_hpack_state(event, conn);
         if (http2_flag_new(conn->flags)) {
             event->hpack_flags |= h2_hpack_new_connection;
             conn->flags &= ~http2_conn_flag_new;
+            first_block = 1;
         }
     } else {
         event->hpack_flags |= h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
     }
 
     const void *buf = (const unsigned char *)g_ctx->args.u_buf + g_ctx->pos;
+    u32 captured = 0;
     if (event_type == k_event_type_k_http2_request_headers) {
         bpf_probe_read(event->data, sizeof(event->data), buf);
+        captured = sizeof(event->data);
     } else {
-        bpf_probe_read(event->ret_data, sizeof(event->ret_data), buf);
+        h2_read_ret_data(event->ret_data, buf);
+        captured = sizeof(event->ret_data);
     }
-    bpf_ringbuf_submit(event, get_flags());
-    return 1;
+
+    const u32 bytes_len = (u32)g_ctx->args.bytes_len;
+    const u32 available = bytes_len > g_ctx->pos ? bytes_len - g_ctx->pos : 0;
+    // Only a connection's first block goes whole by default: it fills the
+    // table userspace tracks. A later block cut at the inline capture hides
+    // only its own insertions, which userspace counts from the next block's
+    // reference to the connection's :authority, so the ring buffer carries no
+    // more than the inline capture for it.
+    u32 block_len = 0;
+    if (first_block || g_h2_whole_header_blocks) {
+        block_len = h2_header_block_append_len(frame->length, frame->flags, available, captured);
+    }
+    bpf_clamp_umax(block_len, k_h2_header_block_max);
+    if (block_len && bpf_probe_read((unsigned char *)event + sizeof(*event), block_len, buf) != 0) {
+        block_len = 0;
+    }
+
+    u32 size = sizeof(*event) + block_len;
+    bpf_clamp_umax(size, sizeof(*event) + k_h2_header_block_max);
+    if (events_ringbuf_output(event, size) != 0) {
+        return 0;
+    }
+    return h2_header_event_holds(block_len, captured);
 }
 
 // SERVER finalize: shared post-branch tail of http2_grpc_start. h2g_info /
@@ -285,8 +349,7 @@ static __always_inline void http2_grpc_start(void *ctx,
         h2g_info->new_conn_id = h2g->id;
     }
     if (h2g) {
-        h2g_info->hpack_flags = (h2g->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                                (h2g->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+        h2_set_hpack_state(h2g_info, h2g);
     } else {
         h2g_info->hpack_flags = h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
     }
@@ -380,15 +443,14 @@ http2_grpc_end(http2_conn_stream_t *stream, http2_grpc_request_t *prev_info, voi
         http2_conn_info_data_t *conn =
             bpf_map_lookup_elem(&ongoing_http2_connections, &stream->pid_conn);
         if (conn) {
-            prev_info->hpack_flags = (conn->req_hpack_poisoned * h2_hpack_req_unreliable) |
-                                     (conn->resp_hpack_poisoned * h2_hpack_resp_unreliable);
+            h2_set_hpack_state(prev_info, conn);
         } else {
             prev_info->hpack_flags |= h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
         }
 
         http2_grpc_request_t *trace = events_ringbuf_reserve(sizeof(*trace), 0);
         if (trace) {
-            bpf_probe_read(prev_info->ret_data, k_kprobes_http2_ret_buf_size, u_buf);
+            h2_read_ret_data(prev_info->ret_data, u_buf);
             __builtin_memcpy(trace, prev_info, sizeof(http2_grpc_request_t));
             bpf_ringbuf_submit(trace, get_flags());
         }
@@ -446,8 +508,8 @@ static __always_inline u8 h2_keeps_cut_frame(const grpc_frames_ctx_t *g_ctx,
 
     const u32 remaining = g_ctx->args.bytes_len - g_ctx->pos;
     const u32 frame_size = frame->length + k_frame_header_len;
-    return remaining < k_frame_header_len || (is_headers_frame(frame) && frame_size > remaining &&
-                                              frame_size <= k_kprobes_http2_buf_size);
+    return remaining < k_frame_header_len ||
+           (is_headers_frame(frame) && frame_size > remaining && frame_size <= k_h2_cut_keep_len);
 }
 
 static __always_inline u8 h2_frame_plausible(const frame_header_t *frame) {
@@ -485,7 +547,7 @@ static __always_inline void h2_save_cut_frame(const grpc_frames_ctx_t *g_ctx) {
         const u32 remaining = bytes_len - pos;
         if (h2_keeps_cut_frame(g_ctx, &frame)) {
             u32 len = remaining;
-            bpf_clamp_umax(len, k_kprobes_http2_buf_size);
+            bpf_clamp_umax(len, k_h2_cut_keep_len);
             u32 at = pos;
             bpf_clamp_umax(at, k_iovec_max_len);
             bpf_probe_read(cut->data, len, (const unsigned char *)g_ctx->args.u_buf + at);
@@ -531,7 +593,7 @@ static __always_inline void h2_resume_cut_frame(grpc_frames_ctx_t *g_ctx) {
     } else if (!cut->skip && cut->len) {
         unsigned char *joined = h2_joined_mem();
         u32 kept = cut->len;
-        bpf_clamp_umax(kept, k_kprobes_http2_buf_size);
+        bpf_clamp_umax(kept, k_h2_cut_keep_len);
         u32 len = read_len;
         bpf_clamp_umax(len, k_iovec_max_len);
 
@@ -621,11 +683,8 @@ handle_headers_frame(void *ctx, grpc_frames_ctx_t *g_ctx, const frame_header_t *
         const u8 event_type =
             response ? k_event_type_k_http2_response_headers : k_event_type_k_http2_request_headers;
         const u8 poison = response ? h2_hpack_resp_unreliable : h2_hpack_req_unreliable;
-        if (!http2_emit_hpack_event(g_ctx, frame, event_type)) {
-            http2_poison_hpack(&g_ctx->stream, &g_ctx->prev_info, poison);
-        }
-        const u32 capture_size = response ? k_kprobes_http2_ret_buf_size : k_kprobes_http2_buf_size;
-        if (frame->length + k_frame_header_len > capture_size) {
+        // a frame userspace did not get whole leaves its table unreliable
+        if (frame->length + k_frame_header_len > http2_emit_hpack_event(g_ctx, frame, event_type)) {
             http2_poison_hpack(&g_ctx->stream, &g_ctx->prev_info, poison);
         }
 
@@ -637,10 +696,8 @@ handle_headers_frame(void *ctx, grpc_frames_ctx_t *g_ctx, const frame_header_t *
         // Not starting new grpc request, found end frame in a start, likely
         // just terminating prev connection
         if (!(is_flags_only_frame(frame) && http_grpc_stream_ended(frame))) {
-            if (!http2_emit_hpack_event(g_ctx, frame, k_event_type_k_http2_request_headers)) {
-                http2_poison_hpack(&g_ctx->stream, 0, h2_hpack_req_unreliable);
-            }
-            if (frame->length + k_frame_header_len > k_kprobes_http2_buf_size) {
+            if (frame->length + k_frame_header_len >
+                http2_emit_hpack_event(g_ctx, frame, k_event_type_k_http2_request_headers)) {
                 http2_poison_hpack(&g_ctx->stream, 0, h2_hpack_req_unreliable);
             }
             h2_tail_call(ctx, g_ctx, k_tail_protocol_http2_grpc_handle_start_frame);

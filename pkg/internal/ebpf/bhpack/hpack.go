@@ -100,7 +100,22 @@ type Decoder struct {
 
 	firstField       bool // processing the first field of the header block
 	tableSizeUpdates uint8
-	failedToIndex    bool
+
+	// partial is set once part of this direction's header stream went unobserved.
+	// The dynamic table then holds only the entries inserted since, which are
+	// exactly the peer's newest ones, so references to them still resolve; older
+	// entries are unknown and resolve to <BAD INDEX>. It clears once the tracked
+	// entries fill the table, as no unknown entry can remain beside them.
+	partial bool
+
+	// gapAt is, while a gap is pending, how many of the tracked entries predate
+	// it, and -1 when none is (see MarkGap). The peer inserted an unknown number
+	// of entries between those and the ones tracked since, so references past
+	// the newer ones stay unknown until RealignOn counts the hidden entries.
+	gapAt int
+
+	// trialEnts is the storage countHolds reuses for its trial tables.
+	trialEnts []HeaderField
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic
@@ -108,12 +123,11 @@ type Decoder struct {
 // parsed, in the same goroutine as calls to Write, before Write returns.
 func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decoder {
 	d := &Decoder{
-		emit:          emitFunc,
-		emitEnabled:   true,
-		firstField:    true,
-		failedToIndex: false,
+		emit:        emitFunc,
+		emitEnabled: true,
+		firstField:  true,
+		gapAt:       -1,
 	}
-	d.dynTab.table.init()
 	d.dynTab.allowedMaxSize = maxDynamicTableSize
 	d.dynTab.setMaxSize(maxDynamicTableSize)
 	return d
@@ -155,7 +169,7 @@ func (d *Decoder) EmitEnabled() bool { return d.emitEnabled }
 // underlying buffers for garbage reasons.
 
 func (d *Decoder) SetMaxDynamicTableSize(v uint32) {
-	d.dynTab.setMaxSize(v)
+	d.evicted(d.dynTab.setMaxSize(v))
 }
 
 // SetAllowedMaxDynamicTableSize sets the upper bound that the encoded
@@ -173,25 +187,34 @@ type dynamicTable struct {
 	allowedMaxSize uint32 // maxSize may go up to this, inclusive
 }
 
-func (dt *dynamicTable) setMaxSize(v uint32) {
+// setMaxSize returns how many entries it evicted.
+func (dt *dynamicTable) setMaxSize(v uint32) int {
 	dt.maxSize = v
-	dt.evict()
+	return dt.evict()
 }
 
-func (dt *dynamicTable) add(f HeaderField) {
+// reset drops every entry while keeping the size limits.
+func (dt *dynamicTable) reset() {
+	dt.table = headerFieldTable{}
+	dt.size = 0
+}
+
+// add returns how many entries it evicted.
+func (dt *dynamicTable) add(f HeaderField) int {
 	dt.table.addEntry(f)
 	dt.size += f.Size()
-	dt.evict()
+	return dt.evict()
 }
 
-// If we're too big, evict old stuff.
-func (dt *dynamicTable) evict() {
+// If we're too big, evict old stuff. Returns how many entries it evicted.
+func (dt *dynamicTable) evict() int {
 	var n int
 	for dt.size > dt.maxSize && n < dt.table.len() {
 		dt.size -= dt.table.ents[n].Size()
 		n++
 	}
 	dt.table.evictOldest(n)
+	return n
 }
 
 func (d *Decoder) maxTableIndex() int {
@@ -210,6 +233,10 @@ func (d *Decoder) at(i uint64) (hf HeaderField, ok bool) {
 		return staticTable.ents[i-1], true
 	}
 	if i > uint64(d.maxTableIndex()) {
+		return
+	}
+	if d.gapAt >= 0 && int(i)-staticTable.len() > d.dynTab.table.len()-d.gapAt {
+		// past the entries tracked since the gap: hidden or from before it
 		return
 	}
 	// In the dynamic table, newer entries have lower indices.
@@ -355,27 +382,71 @@ func (d *Decoder) parseFieldIndexed() error {
 	}
 	hf, ok := d.at(idx)
 	d.buf = buf
-	// One failed lookup means the dynamic table is out of sync with the peer's:
-	// from then on any dynamic resolution may name the wrong field, so emit
-	// <BAD INDEX> for all of them instead of a plausible-but-wrong header
-	if !ok || d.dynTableUnreliable(idx) {
-		d.failedToIndex = true
-		return d.callEmit(HeaderField{Name: "<BAD INDEX>", Value: ""})
+	if !ok {
+		d.lookupFailed()
+		return d.callEmit(HeaderField{Name: badIndexName})
+	}
+	if hf.Name == unknownName {
+		return d.callEmit(HeaderField{Name: badIndexName, Value: hf.Value})
 	}
 	return d.callEmit(HeaderField{Name: hf.Name, Value: hf.Value})
 }
 
-// dynTableUnreliable reports whether idx resolves through a dynamic table already
-// known to be out of sync with the peer's; static table entries stay valid
-func (d *Decoder) dynTableUnreliable(idx uint64) bool {
-	return d.failedToIndex && idx > uint64(staticTable.len())
+const (
+	badIndexName = "<BAD INDEX>"
+	// unknownName marks a tracked entry whose name referenced an unknown entry.
+	// Real header names are never empty, and the empty name keeps the entry's
+	// size a lower bound, so the table never evicts an entry the peer still has.
+	unknownName = ""
+	// entryOverhead is the fixed per-entry size of RFC 7541 section 4.1.
+	entryOverhead = 32
+)
+
+// DebugState reports the tracked table (entries, size, partial mode).
+func (d *Decoder) DebugState() (entries int, size uint32, partial bool) {
+	return d.dynTab.table.len(), d.dynTab.size, d.partial
 }
 
 // MarkUnreliable records that part of this direction's header stream was never
-// observed: the dynamic table may be out of sync with the peer's, so dynamic
-// resolutions must no longer be trusted.
+// observed. Every entry inserted before this point becomes unknown: the table
+// restarts empty and tracks only what is inserted from here on.
 func (d *Decoder) MarkUnreliable() {
-	d.failedToIndex = true
+	d.dynTab.reset()
+	d.partial = true
+	d.gapAt = -1
+}
+
+// lookupFailed handles a reference past the tracked table. While fully in sync
+// that means insertions were missed, so the table can no longer be trusted;
+// while partial or with a gap pending it is just a reference to an entry the
+// gap hides or that predates it.
+func (d *Decoder) lookupFailed() {
+	if !d.partial && d.gapAt < 0 {
+		d.MarkUnreliable()
+	}
+}
+
+// insert adds an entry the peer inserted.
+func (d *Decoder) insert(hf HeaderField) {
+	d.evicted(d.dynTab.add(hf))
+	d.noteInsert()
+}
+
+// evicted keeps a pending gap's count of older entries in step with evictions,
+// which always take the oldest entries first.
+func (d *Decoder) evicted(n int) {
+	if d.gapAt > 0 {
+		d.gapAt = max(d.gapAt-n, 0)
+	}
+}
+
+// noteInsert leaves partial mode, or drops a pending gap, once the entries
+// tracked since leave no room for an unknown one in the peer's table.
+func (d *Decoder) noteInsert() {
+	if d.partial && d.dynTab.size+entryOverhead > d.dynTab.maxSize {
+		d.partial = false
+	}
+	d.dropGapWhenFull()
 }
 
 // (same invariants and behavior as parseHeaderFieldRepr)
@@ -391,12 +462,10 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 	var undecodedName undecodedString
 	if nameIdx > 0 {
 		ihf, ok := d.at(nameIdx)
-		if !ok || d.dynTableUnreliable(nameIdx) {
-			d.failedToIndex = true
-			hf.Name = "<BAD INDEX>"
-		} else {
-			hf.Name = ihf.Name
+		if !ok {
+			d.lookupFailed()
 		}
+		hf.Name = ihf.Name // unknownName when the lookup failed
 	} else {
 		undecodedName, buf, err = d.readString(buf)
 		if err != nil {
@@ -420,10 +489,15 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 		}
 	}
 	d.buf = buf
-	if it.indexed() && !d.failedToIndex {
-		d.dynTab.add(hf)
+	if it.indexed() {
+		// an entry with an unknown name is still added: skipping it would shift
+		// every later index against the peer's table
+		d.insert(hf)
 	}
 	hf.Sensitive = it.sensitive()
+	if hf.Name == unknownName {
+		hf.Name = badIndexName
+	}
 	return d.callEmit(hf)
 }
 
@@ -455,7 +529,7 @@ func (d *Decoder) parseDynamicTableSizeUpdate() error {
 	if size > uint64(d.dynTab.allowedMaxSize) {
 		return DecodingError{errors.New("dynamic table size update too large")}
 	}
-	d.dynTab.setMaxSize(uint32(size))
+	d.evicted(d.dynTab.setMaxSize(uint32(size)))
 	d.tableSizeUpdates++
 	d.buf = buf
 	return nil
@@ -556,4 +630,70 @@ func (d *Decoder) decodeString(u undecodedString) (string, error) {
 	buf.Reset() // be nice to GC
 	bufPool.Put(buf)
 	return s, err
+}
+
+// PeekFirstField reports the first header field of block without changing the
+// decoder: its name (empty when it references an entry this decoder does not
+// track) and, for a literal, its value. Pseudo-headers must open a block, so
+// the first field tells a request block from a response or trailers block.
+func (d *Decoder) PeekFirstField(block []byte) (name, value string, ok bool) {
+	const (
+		sizeUpdateMask = 0xe0
+		sizeUpdate     = 0x20
+	)
+	p := block
+	for len(p) > 0 && p[0]&sizeUpdateMask == sizeUpdate {
+		var err error
+		if _, p, err = readVarInt(5, p); err != nil {
+			return "", "", false
+		}
+	}
+	if len(p) == 0 {
+		return "", "", false
+	}
+
+	b := p[0]
+	if b&0x80 != 0 {
+		idx, _, err := readVarInt(7, p)
+		if err != nil {
+			return "", "", false
+		}
+		hf, found := d.at(idx)
+		if !found {
+			return "", "", true
+		}
+		return hf.Name, hf.Value, true
+	}
+
+	prefix := byte(4)
+	if b&0xc0 == 0x40 {
+		prefix = 6
+	}
+	nameIdx, rest, err := readVarInt(prefix, p)
+	if err != nil {
+		return "", "", false
+	}
+	if nameIdx > 0 {
+		if hf, found := d.at(nameIdx); found {
+			name = hf.Name
+		}
+	} else {
+		u, r, err := d.readString(rest)
+		if err != nil {
+			return "", "", false
+		}
+		if name, err = d.decodeString(u); err != nil {
+			return "", "", false
+		}
+		rest = r
+	}
+	u, _, err := d.readString(rest)
+	if err != nil {
+		return name, "", true
+	}
+	value, err = d.decodeString(u)
+	if err != nil {
+		return name, "", true
+	}
+	return name, value, true
 }

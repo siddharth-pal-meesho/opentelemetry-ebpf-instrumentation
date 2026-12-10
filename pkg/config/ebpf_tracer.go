@@ -39,6 +39,10 @@ type MapsConfig struct {
 	//   < 0: shrinks size (1/2 per step)
 	//   = 0: no change
 	GlobalScaleFactor int `yaml:"global_scale_factor" validate:"gte=-3,lte=3"`
+	// EventsRingBufScaleFactor scales the events ring buffer, the one every
+	// request event goes through, in powers of two on top of GlobalScaleFactor,
+	// and leaves every other map as it is: 3 makes the 1 MiB buffer 8 MiB.
+	EventsRingBufScaleFactor int `yaml:"events_ringbuf_scale_factor" validate:"gte=-3,lte=3"`
 }
 
 // EBPFTracer configuration for eBPF programs
@@ -75,6 +79,13 @@ type EBPFTracer struct {
 	// headers to process any 'Traceparent' fields.
 	TrackRequestHeaders bool `yaml:"track_request_headers" env:"OTEL_EBPF_BPF_TRACK_REQUEST_HEADERS" validate:"boolean"`
 
+	// TraceResponseAdopt (Meesho fork, alias patch) scans HTTP/1 server
+	// responses for an app-echoed "traceresponse" header and adopts its trace
+	// id for the server span, so in-process instrumentation (e.g. the OTel
+	// javaagent) and node-level spans agree even when the inbound request
+	// carried no traceparent.
+	TraceResponseAdopt bool `yaml:"trace_response_adopt" env:"OTEL_EBPF_BPF_TRACE_RESPONSE_ADOPT" validate:"boolean"`
+
 	// Must be at least 0
 	HTTPRequestTimeout time.Duration `yaml:"http_request_timeout" env:"OTEL_EBPF_BPF_HTTP_REQUEST_TIMEOUT" validate:"gte=0"`
 
@@ -85,6 +96,13 @@ type EBPFTracer struct {
 	// Enables distributed context propagation.
 	// Can be a combination of: headers, tcp (e.g., "headers,tcp" or "all")
 	ContextPropagation ContextPropagationMode `yaml:"context_propagation" env:"OTEL_EBPF_BPF_CONTEXT_PROPAGATION"`
+
+	// ContextPropagationLanguages (Meesho fork) restricts context propagation to
+	// processes of these languages, by their telemetry.sdk.language name (e.g.
+	// "go"). Empty propagates for every instrumented process, as upstream does.
+	// When set, the socket-level injector enrolls only the listed processes'
+	// sockets and never falls back to enrolling every socket on the host.
+	ContextPropagationLanguages []string `yaml:"context_propagation_languages" env:"OTEL_EBPF_BPF_CONTEXT_PROPAGATION_LANGUAGES" envSeparator:","`
 
 	// Skips checking the kernel version for bpf_loop functionality. Some modified kernels have this
 	// backported prior to version 5.17.
@@ -101,6 +119,14 @@ type EBPFTracer struct {
 	// kernel CPU to busy Go services. Setups that only export metrics do not need these links.
 	// Loaded from Config v2 only.
 	DisableGoChannelLinks bool `yaml:"-" env:"-"`
+
+	// HTTP2WholeHeaderBlocks (Meesho fork) appends every HTTP/2 header block
+	// that outgrows the inline capture to its event, up to one 16 KiB frame.
+	// On by default. Off, only a connection's first block goes whole: the
+	// request side counts what a later cut block hides from the connection's
+	// :authority, so the ring buffer carries the inline capture alone for it.
+	// That count can name the wrong host on a connection first seen mid-life.
+	HTTP2WholeHeaderBlocks bool `yaml:"http2_whole_header_blocks" env:"OTEL_EBPF_BPF_HTTP2_WHOLE_HEADER_BLOCKS" validate:"boolean"`
 
 	// Optimizes for getting requests information immediately when request response is seen
 	HighRequestVolume bool `yaml:"high_request_volume" env:"OTEL_EBPF_BPF_HIGH_REQUEST_VOLUME" validate:"boolean"`
@@ -335,4 +361,29 @@ func (ContextPropagationMode) JSONSchema() *jsonschema.Schema {
 		Title:       "Context Propagation Mode",
 		Description: "Configures distributed context propagation. Can be 'all' to enable all methods, 'disabled'/'' to disable, or a comma-separated list of methods: 'headers' for HTTP headers, 'tcp' for TCP options (e.g. \"headers,tcp\").",
 	}
+}
+
+// PropagationLanguageFiltered reports whether context propagation is restricted
+// to some languages.
+func (e *EBPFTracer) PropagationLanguageFiltered() bool {
+	return len(e.ContextPropagationLanguages) > 0
+}
+
+// PropagatesForLanguage reports whether context propagation may write into the
+// requests of a process of this language (its telemetry.sdk.language name).
+func (e *EBPFTracer) PropagatesForLanguage(lang string) bool {
+	if !e.PropagationLanguageFiltered() {
+		return true
+	}
+	for _, l := range e.ContextPropagationLanguages {
+		if strings.EqualFold(strings.TrimSpace(l), lang) {
+			return true
+		}
+	}
+	return false
+}
+
+// PropagatesHeadersFor reports whether HTTP header propagation is on for this language.
+func (e *EBPFTracer) PropagatesHeadersFor(lang string) bool {
+	return e.ContextPropagation.HasHeaders() && e.PropagatesForLanguage(lang)
 }

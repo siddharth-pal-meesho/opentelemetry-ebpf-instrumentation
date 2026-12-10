@@ -71,6 +71,109 @@ SCRATCH_MEM_TYPED(round_trip_client_data, http_client_data_t)
 
 /* HTTP Server */
 
+// Where the fields of a server request are. A handler is handed a
+// *net/http.Request; the HTTP/2 server of Go 1.27 (net/http/internal/http2)
+// starts its handlers with its own *ServerRequest instead.
+typedef struct server_request_layout {
+    u64 method;
+    u64 url;
+    u64 content_length;
+    u64 host;
+    u64 proto_major;
+    u64 proto_minor;
+} server_request_layout_t;
+
+static __always_inline void http_request_layout(server_request_layout_t *l) {
+    off_table_t *ot = get_offsets_table();
+
+    l->method = go_offset_of(ot, (go_offset){.v = _method_ptr_pos});
+    l->url = go_offset_of(ot, (go_offset){.v = _url_ptr_pos});
+    l->content_length = go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos});
+    // Request.Host follows ContentLength, TransferEncoding ([]string) and
+    // Close (bool, padded) in every Go release since 1.17; the offsets
+    // table carries no entry for it.
+    enum { k_req_host_after_content_length = 40 };
+    l->host = l->content_length + k_req_host_after_content_length;
+    l->proto_major = go_offset_of(ot, (go_offset){.v = _req_proto_major_pos});
+    l->proto_minor = go_offset_of(ot, (go_offset){.v = _req_proto_minor_pos});
+}
+
+// Fills the invocation from a server request: method, path, query, content
+// length, Host (the :authority of an HTTP/2 request) and protocol version.
+// False when the method or the path cannot be read: no span without them.
+static __always_inline bool read_server_request(void *req,
+                                                const server_request_layout_t *l,
+                                                server_http_func_invocation_t *invocation) {
+    off_table_t *ot = get_offsets_table();
+
+    // Get method from Request.Method
+    if (!read_go_str("method", req, l->method, invocation->method, sizeof(invocation->method))) {
+        bpf_dbg_printk("can't read http Request.Method");
+        return false;
+    }
+
+    // Get path from Request.URL
+    void *url_ptr = 0;
+    int res = bpf_probe_read(&url_ptr, sizeof(url_ptr), (void *)(req + l->url));
+
+    if (res || !url_ptr ||
+        !read_go_str("path",
+                     url_ptr,
+                     go_offset_of(ot, (go_offset){.v = _path_ptr_pos}),
+                     invocation->path,
+                     sizeof(invocation->path))) {
+        bpf_dbg_printk("can't read http Request.URL.Path");
+        return false;
+    }
+
+    // best-effort: the query string is optional, so a failed read must not
+    // drop the event; the buffer stays zeroed and the span has no query
+    read_go_str("raw_query",
+                url_ptr,
+                go_offset_of(ot, (go_offset){.v = _raw_query_ptr_pos}),
+                invocation->raw_query,
+                sizeof(invocation->raw_query));
+
+    bpf_dbg_printk("path=%s", invocation->path);
+    bpf_dbg_printk("raw_query=%s", invocation->raw_query);
+
+    res = bpf_probe_read(&invocation->content_length,
+                         sizeof(invocation->content_length),
+                         (void *)(req + l->content_length));
+    if (res) {
+        bpf_dbg_printk("can't read http Request.ContentLength");
+        return false;
+    }
+
+    // Best-effort: a failed read leaves the span without a host.
+    read_go_str("host", req, l->host, invocation->host, sizeof(invocation->host));
+
+    s64 proto_major = 0;
+    s64 proto_minor = 0;
+
+    if (l->proto_major != (u64)-1 && l->proto_minor != (u64)-1 &&
+        bpf_probe_read_user(
+            &proto_major, sizeof(proto_major), (const unsigned char *)req + l->proto_major) == 0 &&
+        bpf_probe_read_user(
+            &proto_minor, sizeof(proto_minor), (const unsigned char *)req + l->proto_minor) == 0 &&
+        proto_major >= 0 && proto_major <= (u8)-1 && proto_minor >= 0 && proto_minor <= (u8)-1) {
+        invocation->proto_major = (u8)proto_major;
+        invocation->proto_minor = (u8)proto_minor;
+    }
+
+    return true;
+}
+
+// "PRI * HTTP/2.0" is the first line of the HTTP/2 client connection preface
+// (RFC 9113, 3.4), which an HTTP/1 request parser reads as a request with the
+// method PRI. It is never a request of the application.
+static __always_inline bool
+is_http2_preface_request(const server_http_func_invocation_t *invocation) {
+    return invocation->method[0] == 'P' && invocation->method[1] == 'R' &&
+           invocation->method[2] == 'I' && invocation->method[3] == '\0' &&
+           invocation->path[0] == '*' && invocation->path[1] == '\0';
+}
+
 // This instrumentation attaches uprobe to the following function:
 // func (mux *ServeMux) ServeHTTP(w ResponseWriter, r *Request)
 // or other functions sharing the same signature (e.g http.Handler.ServeHTTP)
@@ -83,8 +186,6 @@ int GUARDED_PROG(obi_uprobe_ServeHTTP, struct pt_regs *, ctx) {
     void *req = GO_PARAM4(ctx);
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, goroutine_addr);
-
-    off_table_t *ot = get_offsets_table();
 
     // Lookup any header information setup for us by readContinuedLineSlice
     server_http_func_invocation_t *header_inv =
@@ -102,76 +203,29 @@ int GUARDED_PROG(obi_uprobe_ServeHTTP, struct pt_regs *, ctx) {
     bpf_memset(invocation, 0, sizeof(*invocation));
     invocation->start_monotime_ns = bpf_ktime_get_ns();
 
-    if (req) {
-        server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp);
-        // TODO: if context propagation is supported, overwrite the header value in the map with the
-        // new span context and the same thread id.
+    if (!req) {
+        goto done;
+    }
 
-        // Get method from Request.Method
-        if (!read_go_str("method",
-                         req,
-                         go_offset_of(ot, (go_offset){.v = _method_ptr_pos}),
-                         invocation->method,
-                         sizeof(invocation->method))) {
-            bpf_dbg_printk("can't read http Request.Method");
-            goto done;
-        }
+    server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp);
+    // TODO: if context propagation is supported, overwrite the header value in the map with the
+    // new span context and the same thread id.
 
-        // Get path from Request.URL
-        void *url_ptr = 0;
-        int res = bpf_probe_read(&url_ptr,
-                                 sizeof(url_ptr),
-                                 (void *)(req + go_offset_of(ot, (go_offset){.v = _url_ptr_pos})));
+    server_request_layout_t layout;
+    http_request_layout(&layout);
+    if (!read_server_request(req, &layout, invocation)) {
+        goto done;
+    }
 
-        if (res || !url_ptr ||
-            !read_go_str("path",
-                         url_ptr,
-                         go_offset_of(ot, (go_offset){.v = _path_ptr_pos}),
-                         invocation->path,
-                         sizeof(invocation->path))) {
-            bpf_dbg_printk("can't read http Request.URL.Path");
-            goto done;
-        }
-
-        // best-effort: the query string is optional, so a failed read must not
-        // drop the event; the buffer stays zeroed and the span has no query
-        read_go_str("raw_query",
-                    url_ptr,
-                    go_offset_of(ot, (go_offset){.v = _raw_query_ptr_pos}),
-                    invocation->raw_query,
-                    sizeof(invocation->raw_query));
-
-        bpf_dbg_printk("path=%s", invocation->path);
-        bpf_dbg_printk("raw_query=%s", invocation->raw_query);
-
-        res = bpf_probe_read(
-            &invocation->content_length,
-            sizeof(invocation->content_length),
-            (void *)(req + go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos})));
-        if (res) {
-            bpf_dbg_printk("can't read http Request.ContentLength");
-            goto done;
-        }
-
-        const u64 proto_major_pos = go_offset_of(ot, (go_offset){.v = _req_proto_major_pos});
-        const u64 proto_minor_pos = go_offset_of(ot, (go_offset){.v = _req_proto_minor_pos});
-
-        s64 proto_major = 0;
-        s64 proto_minor = 0;
-
-        if (proto_major_pos != (u64)-1 && proto_minor_pos != (u64)-1 &&
-            bpf_probe_read_user(&proto_major,
-                                sizeof(proto_major),
-                                (const unsigned char *)req + proto_major_pos) == 0 &&
-            bpf_probe_read_user(&proto_minor,
-                                sizeof(proto_minor),
-                                (const unsigned char *)req + proto_minor_pos) == 0 &&
-            proto_major >= 0 && proto_major <= (u8)-1 && proto_minor >= 0 &&
-            proto_minor <= (u8)-1) {
-            invocation->proto_major = (u8)proto_major;
-            invocation->proto_minor = (u8)proto_minor;
-        }
-    } else {
+    if (is_http2_preface_request(invocation)) {
+        // h2c with prior knowledge: net/http parsed the client preface as a
+        // request and its handler is about to hijack the connection. The real
+        // requests are the streams, each started by runHandler on its own
+        // goroutine. Left here, this entry and its trace would be found through
+        // the parent goroutine by every stream of the connection.
+        bpf_dbg_printk("HTTP/2 client preface, not a request");
+        bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
+        bpf_map_delete_elem(&go_trace_map, &g_key);
         goto done;
     }
 
@@ -783,7 +837,7 @@ static __always_inline int serve_http_returns(struct pt_regs *ctx, const bool pa
     trace->type = k_event_type_http_request;
     trace->start_monotime_ns = invocation->start_monotime_ns;
     trace->end_monotime_ns = bpf_ktime_get_ns();
-    trace->host[0] = '\0';
+    __builtin_memcpy(trace->host, invocation->host, sizeof(trace->host));
     if (invocation->is_tls) {
         bpf_memcpy(trace->scheme, "https", 6);
     } else {
@@ -1414,47 +1468,147 @@ int GUARDED_PROG(obi_uprobe_http2ResponseWriterStateWriteHeader, struct pt_regs 
     return 0;
 }
 
-// HTTP 2.0 server support
-SEC("uprobe/http2serverConn_runHandler")
-int GUARDED_PROG(obi_uprobe_http2serverConn_runHandler, struct pt_regs *, ctx) {
-    bpf_dbg_printk("=== uprobe/http2serverConn_runHandler ===");
+// The layout of net/http/internal/http2.ServerRequest (Go 1.27):
+//
+//  Context       context.Context //   0
+//  Proto         string          //  16
+//  ProtoMajor    int             //  32
+//  ProtoMinor    int             //  40
+//  Method        string          //  48
+//  URL           *url.URL        //  64
+//  Header        Header          //  72
+//  Trailer       Header          //  80
+//  Body          io.ReadCloser   //  88
+//  Host          string          // 104
+//  ContentLength int64           // 120
+//
+// The type is internal to the standard library, so it carries no entry in the
+// offsets table. False when Proto and ProtoMajor do not read as "HTTP/x.y" and
+// 1 or 2, which is taken to mean that the layout has changed.
+static __always_inline bool http2_server_request_layout(const void *req,
+                                                        server_request_layout_t *l) {
+    enum {
+        k_sr_proto = 16,
+        k_sr_proto_major = 32,
+        k_sr_proto_minor = 40,
+        k_sr_method = 48,
+        k_sr_url = 64,
+        k_sr_host = 104,
+        k_sr_content_length = 120,
+        k_proto_len = 8, // len("HTTP/2.0")
+    };
 
+    s64 proto_major = 0;
+    if (peek_go_str_len("proto", req, k_sr_proto) != k_proto_len ||
+        bpf_probe_read_user(
+            &proto_major, sizeof(proto_major), (const unsigned char *)req + k_sr_proto_major) ||
+        (proto_major != 1 && proto_major != 2)) {
+        bpf_dbg_printk("unknown http2 ServerRequest layout");
+        return false;
+    }
+
+    l->method = k_sr_method;
+    l->url = k_sr_url;
+    l->content_length = k_sr_content_length;
+    l->host = k_sr_host;
+    l->proto_major = k_sr_proto_major;
+    l->proto_minor = k_sr_proto_minor;
+
+    return true;
+}
+
+// HTTP 2.0 server support
+//
+// func (sc *serverConn) runHandler(rw *responseWriter, req *http.Request, handler func(...))
+//
+// Every stream of an HTTP/2 server connection runs its handler through here, on
+// a goroutine of its own, and this is the only place all of them pass. With the
+// standard library's own HTTP/2 (TLS, or Server.Protocols with unencrypted
+// HTTP/2) the handler is net/http.serverHandler, whose ServeHTTP probe fills the
+// request in again. A server that hands its connections to
+// golang.org/x/net/http2.(*Server).ServeConn itself - h2c.NewHandler does - runs
+// the application's handler directly: serverHandler.ServeHTTP is called once per
+// connection, for the client preface or the upgrade request, never per stream.
+// So the request is read here.
+static __always_inline int http2_server_run_handler(struct pt_regs *ctx, const bool internal_req) {
     void *goroutine_addr = GOROUTINE_PTR(ctx);
     bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
 
     void *sc = GO_PARAM1(ctx);
     void *rw = GO_PARAM2(ctx);
+    void *req = GO_PARAM3(ctx);
     off_table_t *ot = get_offsets_table();
 
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, goroutine_addr);
 
-    if (sc) {
-        http_server_connection_t server = {0};
-        read_server_conn_info(sc + go_offset_of(ot, (go_offset){.v = _sc_conn_pos}), &server.conn);
-        bpf_map_update_elem(&ongoing_server_connections, &g_key, &server, BPF_ANY);
+    if (!sc) {
+        return 0;
+    }
 
-        go_addr_key_t rw_key = {};
-        go_addr_key_from_id(&rw_key, rw);
+    http_server_connection_t server = {0};
+    read_server_conn_info(sc + go_offset_of(ot, (go_offset){.v = _sc_conn_pos}), &server.conn);
+    bpf_map_update_elem(&ongoing_server_connections, &g_key, &server, BPF_ANY);
 
-        tp_info_t *tp = bpf_map_lookup_elem(&http2_server_requests_tp, &rw_key);
-        bpf_dbg_printk("looked up tp: %llx", tp);
+    go_addr_key_t rw_key = {};
+    go_addr_key_from_id(&rw_key, rw);
 
-        if (tp) {
-            server_http_func_invocation_t *inv = serve_http_inv_mem();
-            if (inv) {
-                bpf_memset(inv, 0, sizeof(*inv));
-                __builtin_memcpy(&inv->tp, tp, sizeof(tp_info_t));
-                bpf_dbg_printk("Found traceparent in HTTP2 headers");
-                bpf_map_update_elem(&ongoing_http_server_requests, &g_key, inv, BPF_ANY);
-                go_obi_ctx__begin(
-                    &g_key, k_obi_ctx_http_server, &inv->tp, go_obi_ctx__stack_off(ctx));
-                bpf_map_delete_elem(&http2_server_requests_tp, &rw_key);
-            }
+    tp_info_t *tp = bpf_map_lookup_elem(&http2_server_requests_tp, &rw_key);
+    bpf_dbg_printk("looked up tp: %llx", tp);
+
+    server_http_func_invocation_t *inv = serve_http_inv_mem();
+    if (!inv) {
+        return 0;
+    }
+
+    bpf_memset(inv, 0, sizeof(*inv));
+
+    bool has_request = false;
+    if (req) {
+        server_request_layout_t layout;
+        if (internal_req) {
+            has_request = http2_server_request_layout(req, &layout);
+        } else {
+            http_request_layout(&layout);
+            has_request = true;
         }
+        // a request without a method is a layout this code does not know
+        has_request = has_request && read_server_request(req, &layout, inv) && inv->method[0];
+    }
+
+    if (has_request) {
+        inv->start_monotime_ns = bpf_ktime_get_ns();
+        // the traceparent of the HEADERS frame, else what the connection carries, else a new trace
+        server_trace_parent(goroutine_addr, &inv->tp, tp);
+    } else if (tp) {
+        // only the trace is known: serverHandler.ServeHTTP may still fill the rest in
+        bpf_memset(inv, 0, sizeof(*inv));
+        __builtin_memcpy(&inv->tp, tp, sizeof(tp_info_t));
+        bpf_dbg_printk("Found traceparent in HTTP2 headers");
+    } else {
+        return 0;
+    }
+
+    bpf_map_update_elem(&ongoing_http_server_requests, &g_key, inv, BPF_ANY);
+    go_obi_ctx__begin(&g_key, k_obi_ctx_http_server, &inv->tp, go_obi_ctx__stack_off(ctx));
+    if (tp) {
+        bpf_map_delete_elem(&http2_server_requests_tp, &rw_key);
     }
 
     return 0;
+}
+
+SEC("uprobe/http2serverConn_runHandler")
+int GUARDED_PROG(obi_uprobe_http2serverConn_runHandler, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/http2serverConn_runHandler ===");
+    return http2_server_run_handler(ctx, false);
+}
+
+// net/http/internal/http2.(*serverConn).runHandler: the request is a *ServerRequest
+SEC("uprobe/http2serverConn_runHandler_internal")
+int GUARDED_PROG(obi_uprobe_http2serverConn_runHandler_internal, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/http2serverConn_runHandler_internal ===");
+    return http2_server_run_handler(ctx, true);
 }
 
 static __always_inline bool find_http_client_request_key(const go_addr_key_t *writer_key,

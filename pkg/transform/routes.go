@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
@@ -74,6 +75,9 @@ type RoutesConfig struct {
 	// Max allowed path segment cardinality (per service) for the heuristic matcher
 	// 0 = disabled
 	MaxPathSegmentCardinality int `yaml:"max_path_segment_cardinality" validate:"gte=0"`
+	// Catalog reads each service's own routes from a route catalog service and
+	// names its server spans with them before harvested routes and the unmatch action.
+	Catalog RouteCatalogConfig `yaml:"catalog"`
 
 	// Directional is populated only by config v2 conversion. The fields above
 	// remain the complete v1 YAML surface.
@@ -195,6 +199,7 @@ func (rn *routerNode) provideRoutes(_ context.Context) (swarm.RunFunc, error) {
 						setSpanIgnoreMode(ignoreMode, s)
 					}
 				}
+				preferCatalogRoute(s)
 				if s.Route == "" && routesEnabled {
 					s.Route = matcher.Find(s.Path)
 				}
@@ -203,10 +208,11 @@ func (rn *routerNode) provideRoutes(_ context.Context) (swarm.RunFunc, error) {
 						if s.Service.CustomOutRouteMatcher != nil {
 							s.Route = s.Service.CustomOutRouteMatcher.Find(s.Path)
 						}
-					} else {
-						if s.Service.CustomInRouteMatcher != nil {
-							s.Route = s.Service.CustomInRouteMatcher.Find(s.Path)
-						}
+					} else if s.Service.CustomInRouteMatcher != nil {
+						s.Route = s.Service.CustomInRouteMatcher.Find(s.Path)
+					}
+					if s.Route == "" {
+						s.Route = catalogRoute(s)
 					}
 
 					if s.Route == "" && s.Service.HarvestedRouteMatcher != nil {
@@ -283,8 +289,12 @@ func (rn *routerNode) applyDirectionalPolicy(span *request.Span) {
 		setSpanIgnoreMode(IgnoreMode(ignoreMode), span)
 	}
 
+	preferCatalogRoute(span)
 	if span.Route == "" {
 		span.Route = policy.Matcher.Find(span.Path)
+	}
+	if span.Route == "" {
+		span.Route = catalogRoute(span)
 	}
 	if span.Route == "" && span.IsHTTPSpan() && span.Service.HarvestedRouteMatcher != nil {
 		span.Route = span.Service.HarvestedRouteMatcher.Find(span.Path)
@@ -447,6 +457,59 @@ func chooseUnmatchPolicy(rn *routerNode) (func(rn *routerNode, span *request.Spa
 	}
 
 	return unmatchAction, nil
+}
+
+// preferCatalogRoute replaces a route the application's own router reported
+// (a Go mux pattern) with the route catalog's, when the catalog knows the
+// path. Both ends of a call then name it from the same list, and a mux that
+// mounts a subtree ("/api/") no longer folds every path under it into one API.
+func preferCatalogRoute(s *request.Span) {
+	if s.Route == "" {
+		return
+	}
+	if listed := catalogRoute(s); listed != "" {
+		s.Route = listed
+	}
+}
+
+// catalogRoute names an HTTP span from the route catalog (routes.catalog):
+//   - a server span with a route from the service's own list;
+//   - a client span with a route from the list of the app serving the host the
+//     request went to, as the catalog's host table names it. The caller's own
+//     list says nothing about the callee's paths, so it isn't used.
+//
+// It returns "" when the list, the host's app or the path isn't known.
+func catalogRoute(s *request.Span) string {
+	if !s.IsHTTPSpan() {
+		return ""
+	}
+	if s.IsClientSpan() {
+		if s.Service.CatalogHostMatcher == nil {
+			return ""
+		}
+		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Method, s.Path, spanHeader(s))
+	}
+	if s.Service.CatalogRouteMatcher == nil {
+		return ""
+	}
+	return s.Service.CatalogRouteMatcher.Find(s.Path)
+}
+
+// spanHeader looks up the request headers a span carries: user-agent from the
+// span's UserAgent, else any header the span kept (RequestHeaders), matched by
+// name case-insensitively, its values joined with ",".
+func spanHeader(s *request.Span) route.HeaderFunc {
+	return func(name string) (string, bool) {
+		if s.UserAgent != "" && strings.EqualFold(name, "user-agent") {
+			return s.UserAgent, true
+		}
+		for k, vs := range s.RequestHeaders {
+			if strings.EqualFold(k, name) {
+				return strings.Join(vs, ","), true
+			}
+		}
+		return "", false
+	}
 }
 
 func leaveUnmatchEmpty(_ *routerNode, _ *request.Span) {}

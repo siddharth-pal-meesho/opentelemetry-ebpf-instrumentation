@@ -31,11 +31,36 @@ static __always_inline bool http1_header_scan_enabled(const call_protocol_args_t
            capture_header_buffer && args->protocols.http;
 }
 
+// Meesho fork: a request's later buffers do not start with a method, so they
+// never reach obi_protocol_http. Continue an unfinished Host scan on them.
+static __always_inline void continue_http1_host_scan(call_protocol_args_t *args,
+                                                     bool use_bpf_loop) {
+    if (!use_bpf_loop || !g_bpf_loop_enabled || !args->protocols.http) {
+        return;
+    }
+
+    http_info_t *info = bpf_map_lookup_elem(&ongoing_http, &args->pid_conn);
+    if (!info || info->submitted || !still_reading(info) ||
+        info->host_scan.phase == k_http1_host_done ||
+        http_response_direction(info, args->direction) || info->ssl != args->ssl) {
+        return;
+    }
+
+    u8 packet_type = 0;
+    if (is_http(args->small_buf, MIN_HTTP_SIZE, &packet_type)) {
+        return;
+    }
+
+    continue_http1_request_host_scan(info, args);
+}
+
 static __always_inline int handle_buf_with_args(void *ctx, bool use_bpf_loop) {
     call_protocol_args_t *args = protocol_args();
     if (!args) {
         return 0;
     }
+
+    continue_http1_host_scan(args, use_bpf_loop);
 
     if (http1_header_scan_enabled(args, use_bpf_loop)) {
         http1_header_scan_t *scan = bpf_map_lookup_elem(&http1_header_scans, &args->pid_conn);
@@ -201,12 +226,24 @@ static __always_inline int handle_buf_with_args(void *ctx, bool use_bpf_loop) {
                     if (info->type == k_event_type_http_request) {
                         mark_http_server_thread_trace_response_sent(info);
                     }
+                    // Meesho fork (alias patch): the unparsed response buffer can
+                    // carry the app-echoed traceresponse header.
+                    if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+                        scan_response_traceresponse(args, info, use_bpf_loop);
+                    }
                 } else if (reading) {
                     info->len += args->bytes_len;
                 } else if (responding) {
                     info->end_monotime_ns = bpf_ktime_get_ns();
                     bpf_d_printk("bytes len %d, new bytes %d", info->resp_len, args->bytes_len);
                     info->resp_len += args->bytes_len;
+                    // Meesho fork (alias patch): response headers span several
+                    // writes, and continuation writes do not re-enter
+                    // obi_protocol_http (no status line, is_http() is false) —
+                    // they land here. Keep scanning while in the header region.
+                    if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+                        scan_response_traceresponse(args, info, use_bpf_loop);
+                    }
                 }
 
                 http_send_large_buffer(ctx,

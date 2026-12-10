@@ -233,7 +233,7 @@ func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error) {
 		ebpfcommon.DisableJavaHTTP1Atomics(spec)
 	}
 
-	return []*ebpfcommon.SpecBundle{{Spec: spec, Objects: &p.bpfObjects, Constants: p.constants(ebpfconvenience.ScaledMaxEntries(spec.Maps[BpfMapEvents], p.cfg.EBPF.MapsConfig.GlobalScaleFactor))}}, nil
+	return []*ebpfcommon.SpecBundle{{Spec: spec, Objects: &p.bpfObjects, Constants: p.constants(ebpfconvenience.ScaledEventsEntries(spec.Maps[BpfMapEvents], p.cfg.EBPF.MapsConfig.GlobalScaleFactor, p.cfg.EBPF.MapsConfig.EventsRingBufScaleFactor))}}, nil
 }
 
 func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
@@ -286,12 +286,16 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	m["max_transaction_time"] = uint64(p.cfg.EBPF.MaxTransactionTime.Nanoseconds())
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
+	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
 	m["g_bpf_traceparent_enabled"] = p.cfg.EBPF.TrackRequestHeaders || p.cfg.EBPF.ContextPropagation.IsEnabled()
-	m["g_bpf_header_propagation"] = p.cfg.EBPF.ContextPropagation.HasHeaders()
+	m["g_bpf_traceresponse_enabled"] = p.cfg.EBPF.TraceResponseAdopt
+	// the generic tracer writes headers only on its Java paths (java_tls, Java HTTP/1)
+	javaHeaders := p.cfg.EBPF.PropagatesHeadersFor(svc.InstrumentableJava.String())
+	m["g_bpf_header_propagation"] = javaHeaders
 	canWriteHeaders := p.cfg.EBPF.ContextPropagation.HasHeaders() && !ebpfcommon.IntegrityModeOverride &&
 		ebpfcommon.SupportsContextPropagationWithProbe(p.log)
 	m["g_bpf_probe_write_user_enabled"] = canWriteHeaders
-	m["g_bpf_java_http1_enabled"] = p.cfg.EBPF.ContextPropagation.HasHeaders() && ebpfcommon.SupportsJavaHTTP1Propagation(p.log)
+	m["g_bpf_java_http1_enabled"] = javaHeaders && ebpfcommon.SupportsJavaHTTP1Propagation(p.log)
 	m["jvm_sampling_interval_ns"] = uint64(0)
 	if p.cfg.AppRuntimeMetricsEnabled() {
 		m["jvm_sampling_interval_ns"] = uint64(p.cfg.JVMRuntimeMetrics.SamplingInterval.Nanoseconds())
