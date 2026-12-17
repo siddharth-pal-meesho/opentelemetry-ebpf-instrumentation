@@ -275,6 +275,12 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	// gates the bpf_loop paths; unset it defaults to false and const-DCE drops them
 	m["g_bpf_loop_enabled"] = ebpfcommon.SupportsEBPFLoops(p.log, p.cfg.EBPF.OverrideBPFLoopEnabled)
 
+	// lets the probes that repeat the work of those on tcp_sendmsg and tcp_recvmsg
+	// leave when these see the same socket
+	symbols := ebpfcommon.KernelFunctions(p.log, "tcp_sendmsg", "tcp_recvmsg")
+	m["g_tcp_sendmsg_addr"] = symbols["tcp_sendmsg"]
+	m["g_tcp_recvmsg_addr"] = symbols["tcp_recvmsg"]
+
 	m["http_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.HTTP
 	m["tcp_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.TCP
 	m["mysql_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.MySQL
@@ -287,6 +293,10 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
+	// a fixed array in the kernel; the config validates the count
+	var skipLoopbackPorts [8]uint16
+	copy(skipLoopbackPorts[:], p.cfg.EBPF.SkipLoopbackPorts)
+	m["g_skip_loopback_ports"] = skipLoopbackPorts
 	m["g_bpf_traceparent_enabled"] = p.cfg.EBPF.TrackRequestHeaders || p.cfg.EBPF.ContextPropagation.IsEnabled()
 	m["g_bpf_traceresponse_enabled"] = p.cfg.EBPF.TraceResponseAdopt
 	// the generic tracer writes headers only on its Java paths (java_tls, Java HTTP/1)
@@ -447,6 +457,12 @@ func (p *Tracer) KProbes() map[string]ebpfcommon.ProbeDesc {
 		kp["tcp_sendmsg_fastopen"] = ebpfcommon.ProbeDesc{
 			Required: false,
 			Start:    p.bpfObjects.ObiKprobeTcpRateCheckAppLimited,
+		}
+		// the sends of sockets in our sockmap, which reach TCP as pages
+		kp["tcp_bpf_sendmsg"] = ebpfcommon.ProbeDesc{
+			Required: false,
+			Start:    p.bpfObjects.ObiKprobeTcpBpfSendmsg,
+			End:      p.bpfObjects.ObiKretprobeTcpBpfSendmsg,
 		}
 	}
 

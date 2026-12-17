@@ -26,6 +26,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/java_tasks.h>
 #include <maps/java_vt_threads.h>
+#include <maps/process_uses.h>
 #include <maps/tp_char_buf_mem.h>
 
 #include <pid/pid.h>
@@ -69,7 +70,8 @@ static __always_inline void java_http1_parent(unsigned char *uarg) {
     }
     trace_key_t key = {};
     trace_key_from_pid_tid(&key);
-    const tp_info_pid_t *server = find_parent_java_trace(&key, NULL);
+    const tp_info_pid_t *server =
+        find_parent_java_trace(&key, pid_from_pid_tgid(bpf_get_current_pid_tgid()), NULL);
     const tp_info_t now = {.ts = bpf_ktime_get_ns()};
     java_http1_parent_t parent = {};
     if (server) {
@@ -270,6 +272,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         task_tid(&carrier);
 
         bpf_dbg_printk("Java VT mount carrier=%d vt=%lld", carrier.tid, vt_id);
+        note_process_use(k_uses_java_threads);
         bpf_map_update_elem(&java_vt_threads, &carrier, &vt_id, BPF_ANY);
 
         return 0;
@@ -305,12 +308,13 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         }
 
         bpf_dbg_printk("Java thread mapping [%d] -> [%d]", parent.tid, child.tid);
+        note_process_use(k_uses_java_threads);
         bpf_map_update_elem(&java_tasks, &child, &parent, BPF_ANY);
 
         // Walk the java_tasks chain to find the parent's server trace and
         // refresh traces_ctx_v1 for this child thread.
         trace_key_t t_key = {.p_key = parent, .extra_id = extra_runtime_id_with_task_id(parent_id)};
-        tp_info_pid_t *server_tp = find_parent_java_trace(&t_key, NULL);
+        tp_info_pid_t *server_tp = find_parent_java_trace(&t_key, pid_from_pid_tgid(id), NULL);
 
         if (server_tp && server_tp->valid) {
             obi_ctx__set(id, &server_tp->tp);
@@ -453,6 +457,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         }
 
         const u64 zero = 0;
+        note_process_use(k_uses_tls);
         bpf_map_update_elem(&active_ssl_connections, &p_conn, &zero, BPF_ANY);
         handle_buf_with_connection(ctx, &p_conn, buf, max_len, WITH_SSL, op, orig_dport, 0);
     }

@@ -9,10 +9,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -42,9 +45,20 @@ const (
 const initialHeaderTableSize = 4096
 
 const (
-	maxPendingH2Streams   = 128
+	// minPendingH2Streams is how many unfinished streams any connection may keep.
+	// What it keeps beyond them, up to maxPendingH2Streams, comes out of
+	// h2StreamBudget, which all connections share: streams that never finish, as
+	// cancelled calls don't, then cost a bounded amount of memory.
+	minPendingH2Streams   = 128
+	maxPendingH2Streams   = 8192
 	maxCompletedH2Streams = 128
 )
+
+// h2StreamBudget counts down the streams connections may still keep beyond
+// minPendingH2Streams. A stream takes about 500 bytes.
+var h2StreamBudget atomic.Int64
+
+func init() { h2StreamBudget.Store(32 * 1024) }
 
 const (
 	h2HpackRequestUnreliable  = 0x1
@@ -65,9 +79,15 @@ type h2Connection struct {
 	protocol  Protocol
 	streams   map[uint32]*h2StreamMeta
 	completed map[uint32]struct{}
+	// budgeted is how many of streams were taken from h2StreamBudget
+	budgeted int
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
+	// entries inserted so far by header blocks whose event the kernel dropped,
+	// as last reported per direction
+	reqLost  uint32
+	respLost uint32
 	// event type of this connection's request blocks, learnt from blocks that
 	// open with a request pseudo-header
 	reqType      uint8
@@ -939,6 +959,35 @@ func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info, headerEven
 		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+	skipDroppedH2Inserts(h2c, event)
+}
+
+// skipDroppedH2Inserts makes room in each table for the entries of header blocks
+// whose event the ring buffer had no room for. The kernel counted them, so the
+// names tracked before the drop stay readable. It comes after the gap checks: a
+// restarted table is empty, and unknown entries in it change nothing.
+func skipDroppedH2Inserts(h2c *h2Connection, event *BPFHTTP2Info) {
+	if n := hpackLostSince(&h2c.reqLost, event.ReqHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "request", "conn", event.NewConnId, "entries", n)
+		h2c.hdec.SkipInserts(n)
+		// a dropped block may have carried another :authority unseen
+		h2c.anchorBroken = true
+	}
+	if n := hpackLostSince(&h2c.respLost, event.RespHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "response", "conn", event.NewConnId, "entries", n)
+		h2c.hdecRet.SkipInserts(n)
+	}
+}
+
+// hpackLostSince is how many entries total counts beyond the last report. A late
+// event from before it reports none.
+func hpackLostSince(last *uint32, total uint32) uint32 {
+	n := total - *last
+	if int32(n) <= 0 {
+		return 0
+	}
+	*last = total
+	return n
 }
 
 // markH2RequestCut handles a request block decoded only up to a cut. With an
@@ -992,16 +1041,58 @@ func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	stream := h2c.streams[streamID]
 	if stream == nil {
-		// dropping stream bookkeeping leaves the HPACK tables in sync: they only
-		// depend on every header block being decoded in order
-		if len(h2c.streams) >= maxPendingH2Streams {
-			slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
-			clear(h2c.streams)
+		if !h2c.roomForStream() {
+			h2c.dropOldStreams()
 		}
 		stream = &h2StreamMeta{}
 		h2c.streams[streamID] = stream
 	}
 	return stream
+}
+
+// roomForStream reports whether the connection may keep one more stream, and
+// takes it from the shared budget when the connection's own share is used up.
+func (h2c *h2Connection) roomForStream() bool {
+	n := len(h2c.streams)
+	if n < minPendingH2Streams {
+		return true
+	}
+	if n >= maxPendingH2Streams {
+		return false
+	}
+	if h2StreamBudget.Add(-1) < 0 {
+		h2StreamBudget.Add(1)
+		return false
+	}
+	h2c.budgeted++
+	return true
+}
+
+// dropOldStreams forgets the older half of the unfinished streams: stream ids
+// grow, and the calls most likely to finish yet are the latest. The HPACK tables
+// stay in sync, as they only depend on every header block being decoded in order.
+func (h2c *h2Connection) dropOldStreams() {
+	slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
+	ids := slices.Sorted(maps.Keys(h2c.streams))
+	for _, id := range ids[:(len(ids)+1)/2] {
+		delete(h2c.streams, id)
+	}
+	h2c.settleBudget()
+}
+
+// dropStreams forgets every stream of a connection that is no longer tracked.
+func (h2c *h2Connection) dropStreams() {
+	clear(h2c.streams)
+	h2c.settleBudget()
+}
+
+// settleBudget gives back what the connection holds of the shared budget beyond
+// what its streams need.
+func (h2c *h2Connection) settleBudget() {
+	if spare := h2c.budgeted - max(len(h2c.streams)-minPendingH2Streams, 0); spare > 0 {
+		h2c.budgeted -= spare
+		h2StreamBudget.Add(int64(spare))
+	}
 }
 
 // h2HeaderCapture is the header block a header event holds: the block the
@@ -1043,6 +1134,10 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	}
 	if newConn && !known {
 		h2c.fromStart = true
+	}
+	if !known {
+		// the tables start here: what was dropped before predates them
+		h2c.reqLost, h2c.respLost = event.ReqHpackLost, event.RespHpackLost
 	}
 	markH2DecodersUnreliable(h2c, event, true)
 	// The fields before the cut of a truncated block still decode in order, but
@@ -1175,6 +1270,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	h2c.completed[event.StreamId] = struct{}{}
 	if stream != nil {
 		delete(h2c.streams, event.StreamId)
+		h2c.settleBudget()
 	}
 
 	var response h2ResponseMeta
@@ -1511,11 +1607,22 @@ func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
 	return h2OpensUnknown
 }
 
+// answered reports whether the stream's response was seen or the stream is done.
+func (h2c *h2Connection) answered(streamID uint32) bool {
+	if _, done := h2c.completed[streamID]; done {
+		return true
+	}
+	stream := h2c.streams[streamID]
+	return stream != nil && stream.responseSeen
+}
+
 // h2RequestCaptureIsResponse reports whether a block the kernel labelled a
 // request belongs to the response side. Response blocks open with :status.
-// Trailers open with a regular header on either side; they are the response's
-// when the kernel gave them the other side's event type, as it does when it
-// lost the stream before its trailers arrived.
+// Trailers open with a regular header on either side. They are the response's
+// after the stream's response, also when one process holds both ends of the
+// connection and both sides have one event type. They are too when the kernel
+// gave them the other side's event type, as it does when it lost the stream
+// before its trailers arrived.
 func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture []byte) bool {
 	switch h2CaptureOpening(h2c.hdec, capture) {
 	case h2OpensRequest:
@@ -1524,7 +1631,7 @@ func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture 
 	case h2OpensStatus:
 		return true
 	case h2OpensTrailers:
-		return h2c.reqTypeKnown && event.Type != h2c.reqType
+		return h2c.answered(event.StreamId) || (h2c.reqTypeKnown && event.Type != h2c.reqType)
 	}
 	return false
 }
