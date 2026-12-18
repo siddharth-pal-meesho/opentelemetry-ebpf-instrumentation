@@ -14,6 +14,7 @@ package otel
 
 import (
 	"log/slog"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -68,6 +69,62 @@ func apiDepKey(span *request.Span) string {
 // apiDepHost is the form of a host that both ends of a request agree on, for
 // server_address and entry_host: host names are case-insensitive, and
 // "name." (fully qualified) names the same host as "name".
+//
+// A value that cannot be a host is no host: "". The host is read off the
+// wire, and a misread request (an HPACK table out of step, payload bytes taken
+// for a header block) puts another header's value or raw bytes here. Left in,
+// each such value is a new series, and some carry user data.
 func apiDepHost(host string) string {
-	return strings.ToLower(strings.TrimSuffix(host, "."))
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !hostShaped(h) {
+		return ""
+	}
+	return h
+}
+
+// otherHeaderValue matches what a host never is but other request headers
+// are, among names without a dot: a number (a pincode, a count), a
+// grpc-timeout (98136u), a long hex id, a UUID, a traceparent or the start of
+// one.
+var otherHeaderValue = regexp.MustCompile(`^(?:[0-9]+[hmsun]?|[0-9a-f]{16,}|` +
+	`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{2}-[0-9a-f]{32}(?:-.*)?)$`)
+
+// hostShaped reports whether h can be a host: an IP address, or a DNS name of
+// letters, digits and hyphens in dot-separated labels (RFC 1123) that is not
+// plainly another header's value. A one-word value (a city, a state code)
+// still passes: nothing in its form tells it from a service's short name.
+func hostShaped(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	label, dots := 0, 0
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		switch {
+		case c == '.':
+			if label == 0 || h[i-1] == '-' {
+				return false
+			}
+			label = 0
+			dots++
+			continue
+		case c == '-':
+			if label == 0 {
+				return false
+			}
+		case (c < 'a' || c > 'z') && (c < '0' || c > '9'):
+			return false
+		}
+		label++
+		if label > 63 {
+			return false
+		}
+	}
+	if label == 0 || h[len(h)-1] == '-' {
+		return false
+	}
+	return dots > 0 || !otherHeaderValue.MatchString(h)
 }

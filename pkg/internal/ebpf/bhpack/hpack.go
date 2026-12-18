@@ -44,6 +44,13 @@ type HeaderField struct {
 	// Sensitive means that this header field should never be
 	// indexed.
 	Sensitive bool
+
+	// DynamicName means the name was neither on the wire nor in the static
+	// table: a literal took it from a dynamic table entry. The name is then
+	// only as good as this decoder's copy of the peer's table. A table that
+	// missed an insertion unnoticed is off by one, and gives the value the
+	// name of the neighbouring entry.
+	DynamicName bool
 }
 
 // IsPseudo reports whether the header field is an http2 pseudo header.
@@ -389,7 +396,7 @@ func (d *Decoder) parseFieldIndexed() error {
 	if hf.Name == unknownName {
 		return d.callEmit(HeaderField{Name: badIndexName, Value: hf.Value})
 	}
-	return d.callEmit(HeaderField{Name: hf.Name, Value: hf.Value})
+	return d.callEmit(HeaderField{Name: hf.Name, Value: hf.Value, DynamicName: hf.DynamicName})
 }
 
 const (
@@ -466,6 +473,7 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 			d.lookupFailed()
 		}
 		hf.Name = ihf.Name // unknownName when the lookup failed
+		hf.DynamicName = ok && nameIdx > uint64(staticTable.len())
 	} else {
 		undecodedName, buf, err = d.readString(buf)
 		if err != nil {

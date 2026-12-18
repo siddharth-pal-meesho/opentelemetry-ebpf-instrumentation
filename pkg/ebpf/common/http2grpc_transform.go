@@ -369,6 +369,13 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 			tp = c
 			return
 		}
+		// Every pseudo-header name is in the static table, and encoders name
+		// a literal from there. One named through the dynamic table is this
+		// decoder's table out of step with the peer's: the value belongs to
+		// another header (a traceparent, a custom header), not to this one.
+		if hf.DynamicName && hf.IsPseudo() {
+			return
+		}
 		switch hf.Name {
 		case ":method":
 			method = hf.Value
