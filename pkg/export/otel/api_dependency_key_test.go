@@ -116,6 +116,29 @@ func TestAPIDepHost(t *testing.T) {
 		"orders.example.": "orders.example",
 		"10.0.0.7":        "10.0.0.7",
 		"":                "",
+		// in-cluster and IPv6 hosts
+		"orders-serving":           "orders-serving",
+		"svc.ns.svc.cluster.local": "svc.ns.svc.cluster.local",
+		"2001:db8::123f":           "2001:db8::123f",
+		// what a misread request leaves here is no host
+		"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01": "",
+		"new york":  "",
+		"logged_in": "",
+		"k:u_123:s_123e4567-e89b-42d3-a456-426614174000": "",
+		"192.0.2.10, 198.51.100.7":                       "",
+		"u=1, i":                                         "",
+		"conf\x00\x00\x07\x00":                           "",
+		"example.com/images/products/123/a.jp":           "",
+		"00-0af7651916cd43dd8448eb211c80319c-b7ad":       "",
+		"12345":                                "",
+		"98136u":                               "",
+		"0123456789abcdef0123456789abcdef":     "",
+		"123e4567-e89b-42d3-a456-426614174000": "",
+		// a dotted name is a host whatever its labels look like
+		"12345.example":     "12345.example",
+		"-leading.example":  "",
+		"trailing-.example": "",
+		"double..dot":       "",
 	} {
 		assert.Equal(t, want, apiDepHost(in), in)
 	}

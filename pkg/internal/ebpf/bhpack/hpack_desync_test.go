@@ -110,7 +110,8 @@ func TestPartialTableRecoversFullSyncThroughChurn(t *testing.T) {
 		tp := hpack.HeaderField{Name: "traceparent", Value: tpValue(i)}
 		fields := decodeAll(t, d, encodeFields(t, enc, &buf, path, tp))
 		require.Equal(t, HeaderField{Name: ":path", Value: "/work.Work/DoWork"}, fields[0])
-		require.Equal(t, HeaderField{Name: "traceparent", Value: tpValue(i)}, fields[1])
+		// traceparent has no static entry: its name comes from the dynamic table
+		require.Equal(t, HeaderField{Name: "traceparent", Value: tpValue(i), DynamicName: true}, fields[1])
 	}
 	assert.False(t, d.partial, "tracked entries fill the table, so no unknown entry remains")
 }

@@ -1514,3 +1514,51 @@ func TestPlainGetAfterGRPCOnSameConnectionIsHTTP(t *testing.T) {
 	assert.Equal(t, "GET", span.Method)
 	assert.Equal(t, "/edgetest/17", span.Path)
 }
+
+// A header block lost without a trace leaves the request table one entry
+// behind the peer's. The next traceparent, a literal named through the dynamic
+// table, then lands on the :authority entry. Its value is not a host and must
+// not be read as one.
+func TestPseudoHeaderNamedThroughDynamicTableIsNotRead(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	const (
+		tpFirst = "00-001f6ca4dd49f899e999ea3a7c0f1dab-9e5179d7828a4f85-01"
+		tpLater = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	)
+	fields := func(tp string, extra ...hpack.HeaderField) []hpack.HeaderField {
+		f := []hpack.HeaderField{
+			{Name: ":method", Value: "POST"},
+			{Name: ":scheme", Value: "http"},
+			{Name: ":path", Value: "/"},
+		}
+		f = append(f, extra...)
+		return append(f,
+			hpack.HeaderField{Name: ":authority", Value: "orders.example:9090"},
+			hpack.HeaderField{Name: "traceparent", Value: tp})
+	}
+
+	// header blocks are read in order as they pass, the span is built later
+	// from what they left
+	observe := func(frame []byte, stream uint32, hpackFlags uint8) request.Span {
+		event := h2Event(frame, makeHeadersFrame(t, []byte{0x88}), 810, stream)
+		event.HpackFlags = hpackFlags
+		observeH2Headers(t, parseContext, event, EventTypeKHTTP2RequestHeaders)
+		observeH2Headers(t, parseContext, event, EventTypeKHTTP2ResponseHeaders)
+		clear(event.Data[:])
+		clear(event.RetData[:])
+		event.Len = 0
+		return completeH2(t, parseContext, event)
+	}
+
+	first := observe(enc.frame(t, fields(tpFirst, hpack.HeaderField{Name: "x-once", Value: "z"})), 1, h2HpackNewConnection)
+	require.Equal(t, "orders.example:9090", first.RequestAuthority)
+
+	// the peer inserts an entry in a block this side never sees
+	enc.frame(t, []hpack.HeaderField{{Name: "x-other", Value: "v"}})
+
+	later := observe(enc.frame(t, fields(tpLater)), 3, 0)
+	assert.NotEqual(t, tpLater, later.RequestAuthority)
+	assert.NotEqual(t, tpLater, later.Host)
+}
