@@ -135,6 +135,169 @@ func TestAPIDep_JoinsEgressToEntry(t *testing.T) {
 	assert.Equal(t, "trace", got["GET /stock"]["join"])
 }
 
+func TestAPIDep_AttributedTraceGivesBackItsCalls(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(clientSpan(tid(1), "/inventory", "svc-b", true))
+	tr.Span(clientSpan(tid(1), "/stock", "svc-c", false))
+	require.Len(t, tr.traces[tid(1)].calls, 2, "calls wait for their entry")
+
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	require.Len(t, tr.traces[tid(1)].calls, 1, "the call under the entry leaves the list")
+	assert.Equal(t, "GET /stock", tr.traces[tid(1)].calls[0].dstAPI)
+
+	flush(tr)
+	require.Len(t, c.adds, 2)
+	assert.Nil(t, tr.traces[tid(1)].calls, "a trace with no waiting call keeps no list")
+	assert.NotNil(t, tr.traces[tid(1)], "the trace itself stays for later calls")
+
+	// a later call of the same trace still finds the entry
+	tr.Span(clientSpan(tid(1), "/inventory", "svc-b", true))
+	require.Len(t, c.adds, 3)
+	assert.Nil(t, tr.traces[tid(1)].calls)
+}
+
+func TestAPIDep_KeepCallsZeroesTheRest(t *testing.T) {
+	all := []apiDepCall{{dstAPI: "a"}, {dstAPI: "b"}, {dstAPI: "c"}}
+	kept := append(all[:0], all[2])
+	got := keepCalls(all, kept)
+	require.Len(t, got, 1)
+	assert.Equal(t, "c", got[0].dstAPI)
+	assert.Equal(t, apiDepCall{}, all[1:3][1], "slots past the kept calls are zeroed")
+	assert.Nil(t, keepCalls(all, all[:0]))
+}
+
+func dialed(s *request.Span, ip string, port int, authority string) *request.Span {
+	s.Host, s.HostPort, s.RequestAuthority = ip, port, authority
+	s.Peer, s.PeerPort = "10.9.9.9", 40000
+	return s
+}
+
+func onConn(s *request.Span, localPort int) *request.Span {
+	s.PeerPort = localPort
+	return s
+}
+
+func TestAPIDep_UnreadConnectionWhoseKeysNameTwoHostsKeepsTheAddress(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// readable connections: /a/ goes to primary, /g/ to recommendation
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, "primary"), 1))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/g", "", true), "10.1.84.220", 80, "recommendation"), 2))
+	// an unread connection carries /a/ and /g/: one host, so the names learnt
+	// for /g/ (or /a/) are not its own
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 3))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/g", "", true), "10.1.84.220", 80, ""), 3))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 3))
+	// another unread connection with /a/ only takes primary
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 4))
+	require.Len(t, c.adds, 6)
+	assert.Equal(t, "primary", c.adds[2]["server_address"], "the first key a connection shows is named")
+	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "after a disagreement the connection keeps its address")
+	assert.Equal(t, "primary", c.adds[5]["server_address"])
+}
+
+func TestAPIDep_UnreadHostTakesTheHostItsAddressAndKeyCarried(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+
+	// a readable call names the host; one on a connection whose host went
+	// unread shows only the address
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 80, ""))
+	// another key to the same address was never named
+	tr.Span(dialed(clientSpan(tid(1), "/cart", "", true), "10.1.84.220", 80, ""))
+	// the same key to another port was never named
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 8080, ""))
+	require.Len(t, c.adds, 4)
+	assert.Equal(t, "storefront-primary.prd", c.adds[0]["server_address"])
+	assert.Equal(t, "storefront-primary.prd", c.adds[1]["server_address"])
+	assert.Equal(t, c.adds[0]["dst_api"], c.adds[1]["dst_api"])
+	assert.NotContains(t, c.adds[1], "server_workload")
+	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
+}
+
+func TestAPIDep_UnreadHostKeepsItsOwnNameWhenTheKeyHadTwo(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// /api/3/x and /api/4/x share the key GET /api/*/x; their route names differ
+	v3 := dialed(clientSpan(tid(1), "/api/3/x", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v3.Route = "/api/3/x"
+	v4 := dialed(clientSpan(tid(1), "/api/4/x", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v4.Route = "/api/4/x"
+	unread := dialed(clientSpan(tid(1), "/api/3/x", "", true), "10.1.84.220", 80, "")
+	unread.Route = "/api/*/x"
+	tr.Span(v3)
+	tr.Span(v4)
+	tr.Span(unread)
+	require.Len(t, c.adds, 3)
+	require.Equal(t, c.adds[0]["dst_key"], c.adds[2]["dst_key"], "the versions share one key")
+	assert.Equal(t, "storefront-primary.prd", c.adds[2]["server_address"], "the host is still the only one seen")
+	assert.Equal(t, "GET /api/*/x", c.adds[2]["dst_api"], "two names under the key: the call keeps its own")
+}
+
+func TestAPIDep_UnreadHostTakesTheNameWhenEachVersionHasItsOwnKey(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	v3 := dialed(clientSpan(tid(1), "/api/3.0/product/dynamic", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v4 := dialed(clientSpan(tid(1), "/api/4.0/product/dynamic", "", true), "10.1.84.220", 80, "storefront-secondary.prd")
+	unread3 := dialed(clientSpan(tid(1), "/api/3.0/product/dynamic", "", true), "10.1.84.220", 80, "")
+	unread3.Route = "/api/*/product/dynamic"
+	unread4 := dialed(clientSpan(tid(1), "/api/4.0/product/dynamic", "", true), "10.1.84.220", 80, "")
+	unread4.Route = "/api/*/product/dynamic"
+	unread4.PeerPort = 40001
+	for _, s := range []*request.Span{v3, v4, unread3, unread4} {
+		tr.Span(s)
+	}
+	require.Len(t, c.adds, 4)
+	assert.NotEqual(t, c.adds[0]["dst_key"], c.adds[1]["dst_key"], "3.0 and 4.0 stay apart in the key")
+	assert.Equal(t, "storefront-primary.prd", c.adds[2]["server_address"])
+	assert.Equal(t, "GET /api/3.0/product/dynamic", c.adds[2]["dst_api"])
+	assert.Equal(t, "storefront-secondary.prd", c.adds[3]["server_address"])
+	assert.Equal(t, "GET /api/4.0/product/dynamic", c.adds[3]["dst_api"])
+}
+
+func TestAPIDep_UnnamedCallIsNeitherLearntNorNamed(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// a gRPC call whose host was read but whose method was not
+	named := dialed(clientSpan(tid(1), "", "", true), "10.1.84.220", 80, "catalog.prd")
+	named.Type, named.Method = request.EventTypeGRPCClient, ""
+	// another call to the address with neither
+	unnamed := dialed(clientSpan(tid(1), "", "", true), "10.1.84.220", 80, "")
+	unnamed.Type, unnamed.Method = request.EventTypeGRPCClient, ""
+	tr.Span(named)
+	tr.Span(unnamed)
+	require.Len(t, c.adds, 2)
+	assert.Equal(t, "10.1.84.220", c.adds[1]["server_address"], "an unnamed call keeps its address")
+	assert.Empty(t, tr.named, "nothing is learnt from a call without a path")
+}
+
+func TestAPIDep_UnreadHostKeepsTheAddressWhenTwoHostsShareIt(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-recommendation.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
+	require.Len(t, c.adds, 5)
+	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "two hosts once seen: the address names neither")
+}
+
+func TestAPIDep_NamedPeersStayBounded(t *testing.T) {
+	tr, _, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	for i := 0; i < apiDepMaxNamedPeers+10; i++ {
+		tr.Span(dialed(clientSpan(tid(1), "/p", "", true), "10.0.0.1", 1000+i, "svc"))
+	}
+	assert.Len(t, tr.named, apiDepMaxNamedPeers)
+	assert.Len(t, tr.namedFIFO, apiDepMaxNamedPeers)
+}
+
 func TestAPIDep_TraceIsolation(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(clientSpan(tid(1), "/a", "x", true))

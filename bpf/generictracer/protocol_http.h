@@ -45,6 +45,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/connection_tracker.h>
 #include <maps/ongoing_http.h>
+#include <maps/process_uses.h>
 #include <maps/tp_info_mem.h>
 #include <maps/tp_char_buf_mem.h>
 
@@ -413,6 +414,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     if (info->type == k_event_type_http_request) {
+        note_process_use(k_uses_delayed_responses);
         info->delayed = 1;
         mark_http_server_thread_trace_response_sent(info);
         if (high_request_volume && !info->ssl) {
@@ -427,6 +429,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     bpf_dbg_printk("Delaying finish http for large request, orig_len=%d", orig_len);
+    note_process_use(k_uses_delayed_responses);
     info->delayed = 1;
 }
 
@@ -583,6 +586,9 @@ commit_http_tp(call_protocol_args_t *args, http_connection_metadata_t *meta, tp_
 
     const u32 type = trace_type_from_meta(meta);
     set_trace_info_for_connection(&args->pid_conn.conn, type, tp_p);
+    if (meta->type == k_event_type_http_request) {
+        note_go_http1_server_tp(&tp_p->tp);
+    }
     // TODO: If the user code setup traceparent manually, don't interfere and add
     // something else with TC L7. The main challenge is that with kprobes, the
     // sock_msg program has already punched a hole in the HTTP headers and has made
@@ -606,6 +612,7 @@ static __always_inline void resolve_wire_client_parent(call_protocol_args_t *arg
     http_info_t *info = bpf_map_lookup_elem(&ongoing_http, &args->pid_conn);
     if (info) {
         info->parent_status = status;
+        info->parent_from_wire = 1;
     }
 }
 
@@ -769,6 +776,7 @@ static __always_inline void inherit_http1_server_traceparent(const call_protocol
     if (goroutine_tp) {
         *goroutine_tp = info->tp;
     }
+    note_go_http1_server_tp(&info->tp);
 
     if (http_server_index_enabled()) {
         unindex_http_server_trace_id(args->pid_conn.pid, previous_trace_id, info->tp.span_id);

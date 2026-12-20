@@ -19,6 +19,7 @@
 #include <bpfcore/bpf_helpers.h>
 #include <bpfcore/bpf_builtins.h>
 
+#include <common/globals.h>
 #include <common/go_addr_key.h>
 #include <common/map_sizing.h>
 #include <common/pin_internal.h>
@@ -35,6 +36,7 @@
 
 #include <logger/bpf_dbg.h>
 
+#include <maps/go_kernel_server_tp.h>
 #include <maps/incoming_trace_map.h>
 
 #include <pid/pid_helpers.h>
@@ -172,6 +174,7 @@ static __always_inline u64 find_parent_goroutine(go_addr_key_t *current) {
 
     u64 r_addr = current->addr;
     go_addr_key_t *parent = current;
+    u64 born = 0; // when the goroutine stepped up from was created
 
     int attempts = 0;
     do {
@@ -185,11 +188,17 @@ static __always_inline u64 find_parent_goroutine(go_addr_key_t *current) {
                 // Debug here commented out on purpose to avoid prints in loops.
                 // bpf_printk("lookup %llx -> %llx", r_addr, g_metadata->parent.addr);
                 r_addr = g_metadata->parent.addr;
+                born = g_metadata->timestamp;
                 parent = &g_metadata->parent;
             } else {
                 break;
             }
         } else {
+            // a goroutine belongs to the request its creator served when it was created. A request that
+            // started later on the creator's goroutine (Go reuses them) is another request.
+            if (born && p_inv->ts > born) {
+                return 0;
+            }
             bpf_dbg_printk("Found parent, r_addr=%lx", r_addr);
             return r_addr;
         }
@@ -249,8 +258,12 @@ static __always_inline void tp_clone(tp_info_t *dest, tp_info_t *src) {
     dest->flags = src->flags;
 }
 
-static __always_inline void
-server_trace_parent(void *goroutine_addr, tp_info_t *tp, tp_info_t *found_tp) {
+// kernel_tp: with OTEL_EBPF_GO_KPROBE_SPANS, the kernel-side server span of this request when the caller
+// knows it (gRPC: by connection and stream). HTTP/1 finds it by the goroutine that read the request.
+static __always_inline void server_trace_parent(void *goroutine_addr,
+                                                tp_info_t *tp,
+                                                tp_info_t *found_tp,
+                                                const tp_info_t *kernel_tp) {
     tp->ts = bpf_ktime_get_ns();
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, goroutine_addr);
@@ -300,6 +313,17 @@ server_trace_parent(void *goroutine_addr, tp_info_t *tp, tp_info_t *found_tp) {
     }
 
     urand_bytes(tp->span_id, SPAN_ID_SIZE_BYTES);
+    if (g_go_kprobe_goroutines) {
+        // the kernel probes make this request's span: the request takes its ids, so every call it makes
+        // names that span as its parent
+        if (!kernel_tp) {
+            kernel_tp = bpf_map_lookup_elem(&go_kernel_server_tp, &g_key);
+        }
+        if (kernel_tp && valid_trace(kernel_tp->trace_id)) {
+            tp_clone(tp, (tp_info_t *)kernel_tp);
+        }
+        bpf_map_delete_elem(&go_kernel_server_tp, &g_key);
+    }
     // found_tp memcpy clobbered ts; reset before go_trace_map store
     tp->ts = bpf_ktime_get_ns();
     bpf_map_update_elem(&go_trace_map, &g_key, tp, BPF_ANY);

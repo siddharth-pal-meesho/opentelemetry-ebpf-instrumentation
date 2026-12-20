@@ -9,10 +9,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -42,9 +45,20 @@ const (
 const initialHeaderTableSize = 4096
 
 const (
-	maxPendingH2Streams   = 128
+	// minPendingH2Streams is how many unfinished streams any connection may keep.
+	// What it keeps beyond them, up to maxPendingH2Streams, comes out of
+	// h2StreamBudget, which all connections share: streams that never finish, as
+	// cancelled calls don't, then cost a bounded amount of memory.
+	minPendingH2Streams   = 128
+	maxPendingH2Streams   = 8192
 	maxCompletedH2Streams = 128
 )
+
+// h2StreamBudget counts down the streams connections may still keep beyond
+// minPendingH2Streams. A stream takes about 500 bytes.
+var h2StreamBudget atomic.Int64
+
+func init() { h2StreamBudget.Store(32 * 1024) }
 
 const (
 	h2HpackRequestUnreliable  = 0x1
@@ -52,12 +66,41 @@ const (
 	h2HpackNewConnection      = 0x4
 )
 
-var (
-	// anchored to '/': a desynced HPACK dynamic table can resolve :path to another
-	// field's value (e.g. a traceparent), which must degrade to "*", not a label
-	validPath        = regexp.MustCompile(`^/[A-Za-z0-9\-/._~]*$`)
-	validContentType = regexp.MustCompile(`^[A-Za-z\-/\+]+$`)
-)
+// validPath tells whether p is '/' followed only by A-Z a-z 0-9 - / . _ ~
+// (the same as ^/[A-Za-z0-9\-/._~]*$, without a regular expression per event).
+// Anchored to '/': a desynced HPACK dynamic table can resolve :path to another
+// field's value (e.g. a traceparent), which must degrade to "*", not a label.
+func validPath(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(p); i++ {
+		if c := p[i]; !isAlnum(c) && c != '-' && c != '/' && c != '.' && c != '_' && c != '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// validContentType tells whether v is one or more of A-Z a-z - / +
+// (the same as ^[A-Za-z\-/\+]+$).
+func validContentType(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; !isAlpha(c) && c != '-' && c != '/' && c != '+' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlpha(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+
+func isAlnum(c byte) bool { return isAlpha(c) || '0' <= c && c <= '9' }
+
+func isWord(c byte) bool { return isAlnum(c) || c == '_' }
 
 type h2Connection struct {
 	hdec      *bhpack.Decoder
@@ -65,9 +108,21 @@ type h2Connection struct {
 	protocol  Protocol
 	streams   map[uint32]*h2StreamMeta
 	completed map[uint32]struct{}
+	// budgeted is how many of streams were taken from h2StreamBudget
+	budgeted int
+	// gen is the sweep generation of the connection's last record (h2Sweeper);
+	// small says its maps were made again empty since; no unanswered stream is
+	// older than oldest
+	gen    uint32
+	small  bool
+	oldest uint32
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
+	// entries inserted so far by header blocks whose event the kernel dropped,
+	// as last reported per direction
+	reqLost  uint32
+	respLost uint32
 	// event type of this connection's request blocks, learnt from blocks that
 	// open with a request pseudo-header
 	reqType      uint8
@@ -139,6 +194,8 @@ type pendingH2Event struct {
 }
 
 type h2StreamMeta struct {
+	// gen is the sweep generation the stream was first kept in (h2Sweeper)
+	gen          uint32
 	requestSeen  bool
 	request      h2RequestMeta
 	requestOK    bool
@@ -233,12 +290,12 @@ func handleHeaderField(hf *bhpack.HeaderField) bool {
 		if pos := strings.Index(val, "?"); pos >= 0 {
 			val = val[:pos]
 		}
-		if validPath.MatchString(val) {
+		if validPath(val) {
 			return true
 		}
 	case "content-type":
 		val := hf.Value
-		if validContentType.MatchString(val) {
+		if validContentType(val) {
 			return true
 		}
 	case "grpc-status":
@@ -874,7 +931,7 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 			if pos := strings.Index(path, "?"); pos >= 0 {
 				path = path[:pos]
 			}
-			if path == "" || !validPath.MatchString(path) {
+			if path == "" || !validPath(path) {
 				path = "*"
 			}
 
@@ -939,6 +996,35 @@ func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info, headerEven
 		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+	skipDroppedH2Inserts(h2c, event)
+}
+
+// skipDroppedH2Inserts makes room in each table for the entries of header blocks
+// whose event the ring buffer had no room for. The kernel counted them, so the
+// names tracked before the drop stay readable. It comes after the gap checks: a
+// restarted table is empty, and unknown entries in it change nothing.
+func skipDroppedH2Inserts(h2c *h2Connection, event *BPFHTTP2Info) {
+	if n := hpackLostSince(&h2c.reqLost, event.ReqHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "request", "conn", event.NewConnId, "entries", n)
+		h2c.hdec.SkipInserts(n)
+		// a dropped block may have carried another :authority unseen
+		h2c.anchorBroken = true
+	}
+	if n := hpackLostSince(&h2c.respLost, event.RespHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "response", "conn", event.NewConnId, "entries", n)
+		h2c.hdecRet.SkipInserts(n)
+	}
+}
+
+// hpackLostSince is how many entries total counts beyond the last report. A late
+// event from before it reports none.
+func hpackLostSince(last *uint32, total uint32) uint32 {
+	n := total - *last
+	if int32(n) <= 0 {
+		return 0
+	}
+	*last = total
+	return n
 }
 
 // markH2RequestCut handles a request block decoded only up to a cut. With an
@@ -992,16 +1078,133 @@ func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	stream := h2c.streams[streamID]
 	if stream == nil {
-		// dropping stream bookkeeping leaves the HPACK tables in sync: they only
-		// depend on every header block being decoded in order
-		if len(h2c.streams) >= maxPendingH2Streams {
-			slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
-			clear(h2c.streams)
+		if !h2c.roomForStream() {
+			h2c.dropOldStreams()
 		}
 		stream = &h2StreamMeta{}
 		h2c.streams[streamID] = stream
 	}
 	return stream
+}
+
+// roomForStream reports whether the connection may keep one more stream, and
+// takes it from the shared budget when the connection's own share is used up.
+func (h2c *h2Connection) roomForStream() bool {
+	n := len(h2c.streams)
+	if n < minPendingH2Streams {
+		return true
+	}
+	if n >= maxPendingH2Streams {
+		return false
+	}
+	if h2StreamBudget.Add(-1) < 0 {
+		h2StreamBudget.Add(1)
+		return false
+	}
+	h2c.budgeted++
+	return true
+}
+
+// dropOldStreams forgets the older half of the unfinished streams: stream ids
+// grow, and the calls most likely to finish yet are the latest. The HPACK tables
+// stay in sync, as they only depend on every header block being decoded in order.
+func (h2c *h2Connection) dropOldStreams() {
+	slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
+	ids := slices.Sorted(maps.Keys(h2c.streams))
+	for _, id := range ids[:(len(ids)+1)/2] {
+		delete(h2c.streams, id)
+	}
+	h2c.settleBudget()
+}
+
+// dropStreams forgets every stream of a connection that is no longer tracked.
+func (h2c *h2Connection) dropStreams() {
+	clear(h2c.streams)
+	h2c.settleBudget()
+}
+
+// settleBudget gives back what the connection holds of the shared budget beyond
+// what its streams need.
+func (h2c *h2Connection) settleBudget() {
+	if spare := h2c.budgeted - max(len(h2c.streams)-minPendingH2Streams, 0); spare > 0 {
+		h2c.budgeted -= spare
+		h2StreamBudget.Add(int64(spare))
+	}
+}
+
+const (
+	// h2SweepEvery is how often the kept connections are swept, at most: the
+	// clock is read once per h2SweepCheck new streams.
+	h2SweepEvery = 10 * time.Second
+	h2SweepCheck = 64
+	// h2UnansweredGens is how many sweeps a stream the server has not answered
+	// is kept for, 50 to 60 s. Nothing else ends such a stream: a call cancelled
+	// at its deadline (RST_STREAM) never ends on the wire, nor does a stream of a
+	// connection that closed, and the cache drops a closed connection only when
+	// 10,240 newer ones push it out. A stream the server answered (its headers
+	// came) is kept until it ends, as a long stream is.
+	h2UnansweredGens = 6
+)
+
+// h2Sweeper forgets streams the server never answered, and makes the maps of
+// idle connections small again: with cancelled calls or connections that
+// close, they would otherwise hold up to 128 streams each for every one of the
+// 10,240 connections the cache keeps.
+type h2Sweeper struct {
+	gen    uint32
+	news   uint32
+	nextAt time.Time
+}
+
+// tick counts a new stream and sweeps the cache when h2SweepEvery has passed.
+func (s *h2Sweeper) tick(conns *lru.Cache[uint64, *h2Connection]) {
+	if s.news++; s.news%h2SweepCheck != 0 {
+		return
+	}
+	now := time.Now()
+	if now.Before(s.nextAt) {
+		return
+	}
+	s.nextAt = now.Add(h2SweepEvery)
+	s.gen++
+	for _, h2c := range conns.Values() {
+		h2c.sweep(s.gen)
+	}
+}
+
+// stamp records the sweep generation a new stream is first kept in.
+func (h2c *h2Connection) stamp(stream *h2StreamMeta, gen uint32) {
+	stream.gen = gen
+	if len(h2c.streams) == 1 {
+		h2c.oldest = gen
+	}
+}
+
+// sweep forgets the streams of the connection that waited h2UnansweredGens
+// sweeps for the server's headers, and when the connection is idle as long,
+// starts its maps again empty: a map keeps the room of the most it ever held.
+// A connection whose unanswered streams are all younger is not looked through.
+func (h2c *h2Connection) sweep(gen uint32) {
+	if len(h2c.streams) > 0 && gen-h2c.oldest >= h2UnansweredGens {
+		oldest := gen
+		for id, stream := range h2c.streams {
+			switch {
+			case !stream.responseSeen && gen-stream.gen >= h2UnansweredGens:
+				delete(h2c.streams, id)
+			case !stream.responseSeen && gen-stream.gen > gen-oldest:
+				// answered streams stay: only the others bound the next look
+				oldest = stream.gen
+			}
+		}
+		h2c.oldest = oldest
+		h2c.settleBudget()
+	}
+	if !h2c.small && len(h2c.streams) == 0 && gen-h2c.gen >= h2UnansweredGens {
+		// late blocks of finished streams come within moments, not a minute
+		h2c.streams = map[uint32]*h2StreamMeta{}
+		h2c.completed = map[uint32]struct{}{}
+		h2c.small = true
+	}
 }
 
 // h2HeaderCapture is the header block a header event holds: the block the
@@ -1041,8 +1244,13 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	if h2c == nil {
 		return nil
 	}
+	h2c.gen, h2c.small = parseContext.h2sweep.gen, false
 	if newConn && !known {
 		h2c.fromStart = true
+	}
+	if !known {
+		// the tables start here: what was dropped before predates them
+		h2c.reqLost, h2c.respLost = event.ReqHpackLost, event.RespHpackLost
 	}
 	markH2DecodersUnreliable(h2c, event, true)
 	// The fields before the cut of a truncated block still decode in order, but
@@ -1059,8 +1267,10 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 		// a late header block of a finished stream: decode it to keep the tables
 		// in sync, but keep nothing for a stream that will not complete again
 		stream = &h2StreamMeta{}
-	} else {
+	} else if stream = h2c.streams[event.StreamId]; stream == nil {
+		parseContext.h2sweep.tick(parseContext.h2c)
 		stream = getOrInitH2Stream(h2c, event.StreamId)
+		h2c.stamp(stream, parseContext.h2sweep.gen)
 	}
 
 	flags := event.Flags
@@ -1116,9 +1326,34 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	return nil
 }
 
-// grpcMethodPath matches a gRPC method path, /package.Service/Method
-// (the package is optional).
-var grpcMethodPath = regexp.MustCompile(`^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$`)
+// grpcMethodPath tells whether p is a gRPC method path, /package.Service/Method
+// (the package is optional): the same as ^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$.
+func grpcMethodPath(p string) bool {
+	if len(p) < 4 || p[0] != '/' {
+		return false
+	}
+	service, method, ok := strings.Cut(p[1:], "/")
+	if !ok || service == "" || method == "" {
+		return false
+	}
+	if c := service[0]; !isAlpha(c) && c != '_' {
+		return false
+	}
+	for i := 1; i < len(service); i++ {
+		if c := service[i]; !isWord(c) && c != '.' {
+			return false
+		}
+	}
+	if c := method[0]; !isAlpha(c) && c != '_' {
+		return false
+	}
+	for i := 1; i < len(method); i++ {
+		if !isWord(method[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 func isGRPCContentType(contentType string) bool {
 	return strings.HasPrefix(contentType, "application/grpc")
@@ -1141,7 +1376,7 @@ func h2RequestIsGRPC(method, path, contentType string, responseGRPC, plaintext b
 		return false // gRPC is always POST
 	}
 	// no content type: guess only for a plaintext request shaped like a gRPC method
-	return plaintext && (path == "*" || grpcMethodPath.MatchString(path))
+	return plaintext && (path == "*" || grpcMethodPath(path))
 }
 
 func h2SpanIsGRPC(span request.Span) bool {
@@ -1175,6 +1410,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	h2c.completed[event.StreamId] = struct{}{}
 	if stream != nil {
 		delete(h2c.streams, event.StreamId)
+		h2c.settleBudget()
 	}
 
 	var response h2ResponseMeta
@@ -1511,11 +1747,22 @@ func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
 	return h2OpensUnknown
 }
 
+// answered reports whether the stream's response was seen or the stream is done.
+func (h2c *h2Connection) answered(streamID uint32) bool {
+	if _, done := h2c.completed[streamID]; done {
+		return true
+	}
+	stream := h2c.streams[streamID]
+	return stream != nil && stream.responseSeen
+}
+
 // h2RequestCaptureIsResponse reports whether a block the kernel labelled a
 // request belongs to the response side. Response blocks open with :status.
-// Trailers open with a regular header on either side; they are the response's
-// when the kernel gave them the other side's event type, as it does when it
-// lost the stream before its trailers arrived.
+// Trailers open with a regular header on either side. They are the response's
+// after the stream's response, also when one process holds both ends of the
+// connection and both sides have one event type. They are too when the kernel
+// gave them the other side's event type, as it does when it lost the stream
+// before its trailers arrived.
 func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture []byte) bool {
 	switch h2CaptureOpening(h2c.hdec, capture) {
 	case h2OpensRequest:
@@ -1524,7 +1771,7 @@ func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture 
 	case h2OpensStatus:
 		return true
 	case h2OpensTrailers:
-		return h2c.reqTypeKnown && event.Type != h2c.reqType
+		return h2c.answered(event.StreamId) || (h2c.reqTypeKnown && event.Type != h2c.reqType)
 	}
 	return false
 }

@@ -19,6 +19,7 @@
 #include <gotracer/go_common.h>
 
 #include <maps/clone_map.h>
+#include <maps/go_kernel_server_tp.h>
 #include <maps/cp_support_connect_info.h>
 #include <maps/fd_map.h>
 #include <maps/fd_to_connection.h>
@@ -27,6 +28,7 @@
 #include <maps/nginx_upstream.h>
 #include <maps/node_manual_ctx_shadow.h>
 #include <maps/nodejs_fd_map.h>
+#include <maps/process_uses.h>
 #include <maps/puma_tasks.h>
 #include <maps/python_thread_state.h>
 #include <maps/server_traces.h>
@@ -93,6 +95,10 @@ trace_key_from_pid_tid_with_p_key(trace_key_t *t_key, const pid_key_t *p_key, u6
 
 static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connection_info_t *p_conn,
                                                               u16 orig_dport) {
+    if (!process_uses_any_of(p_conn->pid, k_uses_nginx)) {
+        return NULL;
+    }
+
     connection_info_part_t client_part = {};
     populate_ephemeral_info(&client_part, &p_conn->conn, orig_dport, p_conn->pid, FD_CLIENT);
     fd_info_t *fd_info = fd_info_for_conn(&client_part);
@@ -110,6 +116,10 @@ static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connecti
 }
 
 static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
+    if (!process_uses_any_of(pid_from_pid_tgid(id), k_uses_puma)) {
+        return NULL;
+    }
+
     puma_task_id_t *task_id = bpf_map_lookup_elem(&puma_worker_tasks, &id);
     bpf_dbg_printk("puma lookup: task_id=%llx", task_id);
     if (!task_id) {
@@ -128,6 +138,10 @@ static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
 
 static __always_inline tp_info_pid_t *
 find_nodejs_parent_trace(const pid_connection_info_t *p_conn, u16 orig_dport, u64 pid_tgid) {
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_nodejs)) {
+        return NULL;
+    }
+
     connection_info_part_t client_part = {};
     populate_ephemeral_info(&client_part, &p_conn->conn, orig_dport, p_conn->pid, FD_CLIENT);
     fd_info_t *fd_info = fd_info_for_conn(&client_part);
@@ -229,6 +243,9 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     if (allow_parent_fallback) {
         *allow_parent_fallback = 1;
     }
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_python)) {
+        return NULL;
+    }
 
     python_task_ref_t task_ref = {};
     const python_task_resolution_t task_resolution =
@@ -259,8 +276,13 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     return server_tp;
 }
 
-static __always_inline tp_info_pid_t *find_parent_java_trace(trace_key_t *t_key,
-                                                             const tp_info_t *wire_tp) {
+static __always_inline tp_info_pid_t *
+find_parent_java_trace(trace_key_t *t_key, u32 pid, const tp_info_t *wire_tp) {
+    // without tasks, find_parent_process_trace finds all there is
+    if (!process_uses_any_of(pid, k_uses_java_threads)) {
+        return NULL;
+    }
+
     // Up to 3 levels of thread nesting allowed
     enum { k_max_depth = 3 };
 
@@ -298,8 +320,41 @@ static __always_inline void delete_go_trace_info(const lw_thread_t lw_thread, co
     bpf_map_delete_elem(&go_trace_map, &g_key);
 }
 
+// The goroutine of the calling thread: Go keeps it in R14 (amd64) or R28 (arm64), and the syscall
+// path from Go code to the kernel does not change that register.
+static __always_inline lw_thread_t current_user_goroutine(void) {
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
+    if (!regs) {
+        return k_lw_thread_none;
+    }
+#if defined(__TARGET_ARCH_x86)
+    return (lw_thread_t)BPF_CORE_READ(regs, r14);
+#elif defined(__TARGET_ARCH_arm64)
+    return (lw_thread_t)BPF_CORE_READ(regs, regs[28]);
+#else
+    return k_lw_thread_none;
+#endif
+}
+
 // Only used for Go generic support, e.g Go fiber, when we handle the requests using the
 // generic protocol parsers.
+// With OTEL_EBPF_GO_KPROBE_SPANS: a Go process's HTTP/1 server span, kept for the goroutine reading the
+// request (the one net/http serves it on), whose uprobes give the request these ids.
+static __always_inline void note_go_http1_server_tp(const tp_info_t *tp) {
+    if (!g_go_kprobe_goroutines || !get_offsets_table()) {
+        return;
+    }
+    const lw_thread_t goroutine = current_user_goroutine();
+    if (goroutine == k_lw_thread_none) {
+        return;
+    }
+    go_addr_key_t g_key = {};
+    go_addr_key_from_id_and_pid(
+        &g_key, (void *)goroutine, pid_from_pid_tgid(bpf_get_current_pid_tgid()));
+    bpf_map_update_elem(&go_kernel_server_tp, &g_key, tp, BPF_ANY);
+}
+
 static __always_inline tp_info_pid_t *find_go_parent_trace(const lw_thread_t lw_thread,
                                                            const u32 pid) {
     go_addr_key_t g_key = {};
@@ -360,6 +415,18 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
         if (parent_trace_matches(go_parent, wire_tp)) {
             return go_parent;
         }
+    } else if (g_go_kprobe_goroutines && !wire_tp && get_offsets_table()) {
+        // a call of a Go process without a trace id on the wire (Redis, SQL, ...) belongs to the request its
+        // goroutine, or the goroutine's creators, serve. With none known it has no parent: the thread under a
+        // goroutine runs many goroutines in turn, so the request it last saw is no evidence.
+        const lw_thread_t goroutine = current_user_goroutine();
+        if (goroutine != k_lw_thread_none) {
+            tp_info_pid_t *go_parent = find_go_parent_trace(goroutine, pid_from_pid_tgid(pid_tgid));
+            if (go_parent) {
+                return go_parent;
+            }
+        }
+        return NULL;
     }
 
     u8 allow_parent_fallback = 1;
@@ -397,7 +464,8 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
         }
     }
 
-    tp_info_pid_t *java_parent = find_parent_java_trace(t_key, wire_tp);
+    tp_info_pid_t *java_parent =
+        find_parent_java_trace(t_key, pid_from_pid_tgid(pid_tgid), wire_tp);
     if (java_parent) {
         return java_parent;
     }
@@ -431,6 +499,9 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
 static __always_inline u8 nodejs_manual_parent_span_id(u64 pid_tgid,
                                                        const unsigned char *trace_id,
                                                        unsigned char *span_id_out) {
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_nodejs)) {
+        return 0;
+    }
     // no shadow: this thread is not inside a Node.js manual span
     const obi_ctx_info_t *shadow = bpf_map_lookup_elem(&node_manual_ctx_shadow, &pid_tgid);
     if (!shadow) {

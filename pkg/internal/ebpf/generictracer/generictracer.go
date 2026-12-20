@@ -275,6 +275,12 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	// gates the bpf_loop paths; unset it defaults to false and const-DCE drops them
 	m["g_bpf_loop_enabled"] = ebpfcommon.SupportsEBPFLoops(p.log, p.cfg.EBPF.OverrideBPFLoopEnabled)
 
+	// lets the probes that repeat the work of those on tcp_sendmsg and tcp_recvmsg
+	// leave when these see the same socket
+	symbols := ebpfcommon.KernelFunctions(p.log, "tcp_sendmsg", "tcp_recvmsg")
+	m["g_tcp_sendmsg_addr"] = symbols["tcp_sendmsg"]
+	m["g_tcp_recvmsg_addr"] = symbols["tcp_recvmsg"]
+
 	m["http_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.HTTP
 	m["tcp_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.TCP
 	m["mysql_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.MySQL
@@ -287,6 +293,11 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
+	m["g_go_kprobe_goroutines"] = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+	// a fixed array in the kernel; the config validates the count
+	var skipLoopbackPorts [8]uint16
+	copy(skipLoopbackPorts[:], p.cfg.EBPF.SkipLoopbackPorts)
+	m["g_skip_loopback_ports"] = skipLoopbackPorts
 	m["g_bpf_traceparent_enabled"] = p.cfg.EBPF.TrackRequestHeaders || p.cfg.EBPF.ContextPropagation.IsEnabled()
 	m["g_bpf_traceresponse_enabled"] = p.cfg.EBPF.TraceResponseAdopt
 	// the generic tracer writes headers only on its Java paths (java_tls, Java HTTP/1)
@@ -447,6 +458,12 @@ func (p *Tracer) KProbes() map[string]ebpfcommon.ProbeDesc {
 		kp["tcp_sendmsg_fastopen"] = ebpfcommon.ProbeDesc{
 			Required: false,
 			Start:    p.bpfObjects.ObiKprobeTcpRateCheckAppLimited,
+		}
+		// the sends of sockets in our sockmap, which reach TCP as pages
+		kp["tcp_bpf_sendmsg"] = ebpfcommon.ProbeDesc{
+			Required: false,
+			Start:    p.bpfObjects.ObiKprobeTcpBpfSendmsg,
+			End:      p.bpfObjects.ObiKretprobeTcpBpfSendmsg,
 		}
 	}
 
@@ -1060,54 +1077,95 @@ func (p *Tracer) parseJVMMemoryPoolRecord(record *ringbuf.Record) ([]jvmruntime.
 	return events, false, nil
 }
 
+// ongoingHTTPBatch is how many entries of the ongoing HTTP map one batch read
+// returns: a scan costs a few system calls instead of two per entry.
+//
 //nolint:cyclop
+const ongoingHTTPBatch = 1024
+
 func (p *Tracer) lookForTimeouts(ctx context.Context, parseCtx *ebpfcommon.EBPFParseContext, ticker *time.Ticker, eventsChan *msg.Queue[[]request.Span]) {
+	keys := make([]BpfPidConnectionInfoT, ongoingHTTPBatch)
+	values := make([]BpfHttpInfoT, ongoingHTTPBatch)
+	batch := true
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case t := <-ticker.C:
-			if p.bpfObjects.OngoingHttp != nil {
-				i := p.bpfObjects.OngoingHttp.Iterate()
-				var k BpfPidConnectionInfoT
-				var v BpfHttpInfoT
-				for i.Next(&k, &v) {
-					// Check if we have a lingering request which we've completed, as in it has EndMonotimeNs
-					// but it hasn't been posted yet, likely missed by the logic that looks at finishing requests
-					// where we track the full response. If we haven't updated the EndMonotimeNs in more than some
-					// short interval, we are likely not going to finish this request from eBPF, so let's do it here.
-					if v.EndMonotimeNs != 0 && v.Submitted == 0 && t.After(timing.KernelTime(v.EndMonotimeNs).Add(10*time.Second)) {
-						// Must use unsafe here, the two bpfHttpInfoTs are the same but generated from different
-						// ebpf2go outputs
-						s, ignore, err := ebpfcommon.HTTPInfoEventToSpan(parseCtx, (*ebpfcommon.BPFHTTPInfo)(unsafe.Pointer(&v)))
-						if !ignore && err == nil {
-							eventsChan.SendCtx(ctx, p.pidsFilter.Filter([]request.Span{s}))
-						}
-						if err := p.bpfObjects.OngoingHttp.Delete(k); err != nil {
-							p.log.Debug("Error deleting ongoing request", "error", err)
-						}
-					} else if v.EndMonotimeNs == 0 && p.cfg.EBPF.HTTPRequestTimeout.Milliseconds() > 0 && t.After(timing.KernelTime(v.StartMonotimeNs).Add(p.cfg.EBPF.HTTPRequestTimeout)) {
-						// If we don't have a request finish with endTime by the configured request timeout, terminate the
-						// waiting request with a timeout 408
-						s, ignore, err := ebpfcommon.HTTPInfoEventToSpan(parseCtx, (*ebpfcommon.BPFHTTPInfo)(unsafe.Pointer(&v)))
+			if p.bpfObjects.OngoingHttp == nil {
+				continue
+			}
+			batch = p.forEachOngoingHTTP(batch, keys, values, func(k *BpfPidConnectionInfoT, v *BpfHttpInfoT) {
+				// Check if we have a lingering request which we've completed, as in it has EndMonotimeNs
+				// but it hasn't been posted yet, likely missed by the logic that looks at finishing requests
+				// where we track the full response. If we haven't updated the EndMonotimeNs in more than some
+				// short interval, we are likely not going to finish this request from eBPF, so let's do it here.
+				if v.EndMonotimeNs != 0 && v.Submitted == 0 && t.After(timing.KernelTime(v.EndMonotimeNs).Add(10*time.Second)) {
+					// Must use unsafe here, the two bpfHttpInfoTs are the same but generated from different
+					// ebpf2go outputs
+					s, ignore, err := ebpfcommon.HTTPInfoEventToSpan(parseCtx, (*ebpfcommon.BPFHTTPInfo)(unsafe.Pointer(v)))
+					if !ignore && err == nil {
+						eventsChan.SendCtx(ctx, p.pidsFilter.Filter([]request.Span{s}))
+					}
+					if err := p.bpfObjects.OngoingHttp.Delete(k); err != nil {
+						p.log.Debug("Error deleting ongoing request", "error", err)
+					}
+				} else if v.EndMonotimeNs == 0 && p.cfg.EBPF.HTTPRequestTimeout.Milliseconds() > 0 && t.After(timing.KernelTime(v.StartMonotimeNs).Add(p.cfg.EBPF.HTTPRequestTimeout)) {
+					// If we don't have a request finish with endTime by the configured request timeout, terminate the
+					// waiting request with a timeout 408
+					s, ignore, err := ebpfcommon.HTTPInfoEventToSpan(parseCtx, (*ebpfcommon.BPFHTTPInfo)(unsafe.Pointer(v)))
 
-						if !ignore && err == nil {
-							s.Status = 408 // timeout
-							if s.RequestStart == 0 {
-								s.RequestStart = s.Start
-							}
-							s.End = s.Start + p.cfg.EBPF.HTTPRequestTimeout.Nanoseconds()
+					if !ignore && err == nil {
+						s.Status = 408 // timeout
+						if s.RequestStart == 0 {
+							s.RequestStart = s.Start
+						}
+						s.End = s.Start + p.cfg.EBPF.HTTPRequestTimeout.Nanoseconds()
 
-							eventsChan.SendCtx(ctx, p.pidsFilter.Filter([]request.Span{s}))
-						}
-						if err := p.bpfObjects.OngoingHttp.Delete(k); err != nil {
-							p.log.Debug("Error deleting ongoing request", "error", err)
-						}
+						eventsChan.SendCtx(ctx, p.pidsFilter.Filter([]request.Span{s}))
+					}
+					if err := p.bpfObjects.OngoingHttp.Delete(k); err != nil {
+						p.log.Debug("Error deleting ongoing request", "error", err)
 					}
 				}
-			}
+			})
 		}
 	}
+}
+
+// forEachOngoingHTTP visits every entry of the ongoing HTTP map. It reads the
+// map in batches while the kernel offers batch reads and reports whether it
+// still does; otherwise it walks the map entry by entry. An entry the visit
+// acts on is deleted, so an entry visited again by the walk after a failed
+// batch read is one the visit left alone.
+func (p *Tracer) forEachOngoingHTTP(batch bool, keys []BpfPidConnectionInfoT, values []BpfHttpInfoT, visit func(*BpfPidConnectionInfoT, *BpfHttpInfoT)) bool {
+	m := p.bpfObjects.OngoingHttp
+	if batch {
+		var cursor ebpf.MapBatchCursor
+		for read := 0; ; {
+			n, err := m.BatchLookup(&cursor, keys, values, nil)
+			for i := range n {
+				visit(&keys[i], &values[i])
+			}
+			read += n
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				return true
+			}
+			p.log.Debug("batch read of ongoing HTTP requests failed, walking the map", "error", err)
+			batch = read > 0 && !errors.Is(err, ebpf.ErrNotSupported)
+			break
+		}
+	}
+	it := m.Iterate()
+	var k BpfPidConnectionInfoT
+	var v BpfHttpInfoT
+	for it.Next(&k, &v) {
+		visit(&k, &v)
+	}
+	return batch
 }
 
 func (p *Tracer) watchForMisclassifedEvents(ctx context.Context) {
