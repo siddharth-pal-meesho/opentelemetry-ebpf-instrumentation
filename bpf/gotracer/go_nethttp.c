@@ -27,6 +27,7 @@
 #include <common/http_types.h>
 #include <common/preempt_guard.h>
 #include <common/protocol_defs.h>
+#include <common/protocol_http2_helpers.h>
 #include <common/ringbuf.h>
 #include <common/scratch_mem.h>
 #include <common/strings.h>
@@ -35,6 +36,7 @@
 
 #include <gotracer/go_common.h>
 #include <gotracer/go_http1_headers.h>
+#include <gotracer/go_http_client_request.h>
 #include <gotracer/go_h2_continuation.h>
 #include <gotracer/go_h2_write.h>
 #include <gotracer/go_large_buffer.h>
@@ -51,9 +53,11 @@
 
 #include <logger/bpf_dbg.h>
 
+#include <maps/go_client_calls.h>
 #include <maps/go_ongoing_http.h>
 #include <maps/go_ongoing_http_client_requests.h>
 #include <maps/go_h2_owned_streams.h>
+#include <maps/ongoing_http2_grpc.h>
 #include <maps/outgoing_trace_map.h>
 #include <maps/tp_char_buf_mem.h>
 
@@ -207,7 +211,7 @@ int GUARDED_PROG(obi_uprobe_ServeHTTP, struct pt_regs *, ctx) {
         goto done;
     }
 
-    server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp);
+    server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp, NULL);
     // TODO: if context propagation is supported, overwrite the header value in the map with the
     // new span context and the same thread id.
 
@@ -443,6 +447,15 @@ int GUARDED_PROG(obi_uprobe_readRequestStart, struct pt_regs *, ctx) {
     bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, goroutine_addr);
+
+    if (g_go_kprobe_goroutines) {
+        // without the ServeHTTP return probe, a connection's next request is the end of its previous one:
+        // its header trace id and its trace stay until here, and must not reach the new request
+        bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
+        bpf_map_delete_elem(&go_trace_map, &g_key);
+        // go_kernel_server_tp stays: on a kept-alive connection net/http reads the next request
+        // (bufio Peek) before readRequest, so the entry there already belongs to this request
+    }
 
     http_server_connection_t *existing = bpf_map_lookup_elem(&ongoing_server_connections, &g_key);
 
@@ -897,8 +910,50 @@ int GUARDED_PROG(obi_uprobe_ServeHTTPReturns, struct pt_regs *, ctx) {
     return serve_http_returns(ctx, false);
 }
 
+typedef struct client_request_layout {
+    u64 method;
+    u64 url;
+    u64 header;
+    u64 content_length;
+} client_request_layout_t;
+
+// net/http.Request
+static __always_inline void http_client_request_layout(client_request_layout_t *l) {
+    off_table_t *ot = get_offsets_table();
+    l->method = go_offset_of(ot, (go_offset){.v = _method_ptr_pos});
+    l->url = go_offset_of(ot, (go_offset){.v = _url_ptr_pos});
+    l->header = go_offset_of(ot, (go_offset){.v = _req_header_ptr_pos});
+    l->content_length = go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos});
+}
+
+// net/http/internal/http2.ClientRequest, which net/http hands its HTTP/2 client since Go 1.27: the fields of the
+// Request it was made from, its header map included, in another order. False when req does not look like one.
+static __always_inline bool http2_client_request_layout(const void *req,
+                                                        client_request_layout_t *l) {
+    enum {
+        k_cr_method = 16,
+        k_cr_url = 32,
+        k_cr_header = 40,
+        k_cr_content_length = 96,
+        k_method_len_max = 32,
+    };
+
+    if (!req || peek_go_str_len("method", req, k_cr_method) > k_method_len_max) {
+        bpf_dbg_printk("unknown http2 ClientRequest layout");
+        return false;
+    }
+
+    l->method = k_cr_method;
+    l->url = k_cr_url;
+    l->header = k_cr_header;
+    l->content_length = k_cr_content_length;
+
+    return true;
+}
+
 /* HTTP Client. We expect to see HTTP client in both HTTP server and gRPC server calls.*/
-static __always_inline void roundTripStartHelper(struct pt_regs *ctx) {
+static __always_inline void roundTripStartHelper(struct pt_regs *ctx,
+                                                 const client_request_layout_t *layout) {
     void *goroutine_addr = GOROUTINE_PTR(ctx);
 
     bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
@@ -920,24 +975,18 @@ static __always_inline void roundTripStartHelper(struct pt_regs *ctx) {
     bpf_memset(trace, 0, sizeof(*trace));
 
     // Get method from Request.Method
-    if (!read_go_str("method",
-                     req,
-                     go_offset_of(ot, (go_offset){.v = _method_ptr_pos}),
-                     trace->method,
-                     sizeof(trace->method))) {
+    if (!read_go_str("method", req, layout->method, trace->method, sizeof(trace->method))) {
         bpf_dbg_printk("can't read http Request.Method");
         return;
     }
 
     bpf_probe_read(&trace->content_length,
                    sizeof(trace->content_length),
-                   (void *)(req + go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos})));
+                   (void *)(req + layout->content_length));
 
     // Get path from Request.URL
     void *url_ptr = 0;
-    bpf_probe_read(&url_ptr,
-                   sizeof(url_ptr),
-                   (void *)(req + go_offset_of(ot, (go_offset){.v = _url_ptr_pos})));
+    bpf_probe_read(&url_ptr, sizeof(url_ptr), (void *)(req + layout->url));
 
     if (url_ptr) {
         if (!read_go_str("path",
@@ -990,14 +1039,14 @@ static __always_inline void roundTripStartHelper(struct pt_regs *ctx) {
 
     if (g_bpf_header_propagation) {
         void *headers_ptr = 0;
-        bpf_probe_read(&headers_ptr,
-                       sizeof(headers_ptr),
-                       (void *)(req + go_offset_of(ot, (go_offset){.v = _req_header_ptr_pos})));
+        bpf_probe_read(&headers_ptr, sizeof(headers_ptr), (void *)(req + layout->header));
         bpf_dbg_printk(
             "goroutine_addr=%lx, req=%llx, headers_ptr=%llx", goroutine_addr, req, headers_ptr);
 
         if (headers_ptr) {
-            bpf_map_update_elem(&header_req_map, &headers_ptr, &goroutine_addr, BPF_ANY);
+            go_addr_key_t headers_key = {};
+            go_addr_key_from_id(&headers_key, headers_ptr);
+            bpf_map_update_elem(&header_req_map, &headers_key, &goroutine_addr, BPF_ANY);
         }
     }
 }
@@ -1005,7 +1054,9 @@ static __always_inline void roundTripStartHelper(struct pt_regs *ctx) {
 SEC("uprobe/roundTrip")
 int GUARDED_PROG(obi_uprobe_roundTrip, struct pt_regs *, ctx) {
     bpf_dbg_printk("=== uprobe/roundTrip ===");
-    roundTripStartHelper(ctx);
+    client_request_layout_t layout;
+    http_client_request_layout(&layout);
+    roundTripStartHelper(ctx, &layout);
     return 0;
 }
 
@@ -1169,7 +1220,9 @@ typedef struct write_subset_invocation {
     u64 io_writer_addr;
     u64 req_goaddr; // request (parent) goroutine, key into ongoing_client_connections
     tp_info_t tp;
-    s64 entry_n; // io.Writer write offset at entry (start of this header block)
+    s64 entry_n;         // io.Writer write offset at entry (start of this header block)
+    bool before_headers; // the request line is still being written
+    u8 _pad[7];
 } write_subset_invocation_t;
 
 struct {
@@ -1179,8 +1232,8 @@ struct {
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
 } ongoing_write_subsets SEC(".maps");
 
-SEC("uprobe/header_writeSubset")
-int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
+static __always_inline int
+on_writeSubset(struct pt_regs *ctx, void *header_addr, void *io_writer_addr, bool before_headers) {
     void *goroutine_addr = GOROUTINE_PTR(ctx);
 
     go_addr_key_t gw_key = {};
@@ -1192,10 +1245,10 @@ int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
 
     bpf_dbg_printk("=== uprobe/header_writeSubset ===");
 
-    void *header_addr = GO_PARAM1(ctx);
-    void *io_writer_addr = GO_PARAM3(ctx);
-
     bpf_dbg_printk("goroutine_addr=%lx, header_addr=%llx", goroutine_addr, header_addr);
+
+    go_addr_key_t header_key = {};
+    go_addr_key_from_id(&header_key, header_addr);
 
     // we don't want to run this code when the header or the buffer is nil
     if (!header_addr || !io_writer_addr) {
@@ -1204,7 +1257,7 @@ int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
 
     off_table_t *ot = get_offsets_table();
 
-    u64 *request_goaddr = bpf_map_lookup_elem(&header_req_map, &header_addr);
+    u64 *request_goaddr = bpf_map_lookup_elem(&header_req_map, &header_key);
 
     if (!request_goaddr) {
         bpf_dbg_printk("Can't find parent go routine for header, header_addr=%llx", header_addr);
@@ -1246,11 +1299,53 @@ int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
         .req_goaddr = parent_goaddr,
         .tp = func_inv->tp,
         .entry_n = entry_n,
+        .before_headers = before_headers,
     };
     bpf_map_update_elem(&ongoing_write_subsets, &gw_key, &inv, BPF_ANY);
 
 done:
-    bpf_map_delete_elem(&header_req_map, &header_addr);
+    bpf_map_delete_elem(&header_req_map, &header_key);
+    return 0;
+}
+
+SEC("uprobe/header_writeSubset")
+int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
+    return on_writeSubset(ctx, GO_PARAM1(ctx), GO_PARAM3(ctx), false);
+}
+
+// The three programs below cover a (*Request).write that holds a copy of writeSubset. This one runs at a call to
+// write(w, ...), the only place that has the writer in a register.
+SEC("uprobe/request_write_merged")
+int GUARDED_PROG(obi_uprobe_requestWrite_merged, struct pt_regs *, ctx) {
+    client_request_layout_t layout;
+    http_client_request_layout(&layout);
+    void *req = GO_PARAM1(ctx);
+    void *header_addr = 0;
+    if (!req || bpf_probe_read_user(&header_addr, sizeof(header_addr), req + layout.header) != 0) {
+        return 0;
+    }
+    return on_writeSubset(ctx, header_addr, GO_PARAM3(ctx), true);
+}
+
+// The call to sortedKeyValues: the header block starts here. The call to sync.(*Pool).Put that ends it runs
+// obi_uprobe_writeSubset_returns.
+SEC("uprobe/header_writeSubset_merged")
+int GUARDED_PROG(obi_uprobe_writeSubset_merged, struct pt_regs *, ctx) {
+    go_addr_key_t gw_key = {};
+    go_addr_key_from_id(&gw_key, GOROUTINE_PTR(ctx));
+    write_subset_invocation_t *inv = bpf_map_lookup_elem(&ongoing_write_subsets, &gw_key);
+    if (!inv) {
+        return 0;
+    }
+    const u64 n_pos = go_offset_of(get_offsets_table(), (go_offset){.v = _io_writer_n_pos});
+    s64 entry_n = 0;
+    if (bpf_probe_read_user(&entry_n, sizeof(entry_n), (void *)(inv->io_writer_addr + n_pos)) !=
+        0) {
+        bpf_map_delete_elem(&ongoing_write_subsets, &gw_key);
+        return 0;
+    }
+    inv->entry_n = entry_n;
+    inv->before_headers = false;
     return 0;
 }
 
@@ -1313,7 +1408,7 @@ static __always_inline int on_writeSubset_returns(struct pt_regs *ctx,
     go_addr_key_from_id(&gw_key, goroutine_addr);
 
     write_subset_invocation_t *inv = bpf_map_lookup_elem(&ongoing_write_subsets, &gw_key);
-    if (!inv) {
+    if (!inv || inv->before_headers) {
         return 0;
     }
 
@@ -1381,6 +1476,11 @@ static __always_inline int on_writeSubset_returns(struct pt_regs *ctx,
         bpf_probe_write_user(dst, end, sizeof(end));
         len += header_len;
         bpf_probe_write_user((void *)(io_writer_addr + io_writer_n_pos), &len, sizeof(len));
+
+        if (g_go_kprobe_goroutines) {
+            const u64 span_id = *(u64 *)inv->tp.span_id;
+            bpf_map_update_elem(&go_client_calls, &span_id, &inv->tp, BPF_ANY);
+        }
 
         // For Go we support two types of HTTP context propagation for now.
         //   1. The one that this code does, which uses the locked down bpf_probe_write_user.
@@ -1530,6 +1630,37 @@ static __always_inline bool http2_server_request_layout(const void *req,
 // the application's handler directly: serverHandler.ServeHTTP is called once per
 // connection, for the client preface or the upgrade request, never per stream.
 // So the request is read here.
+// The server span the kernel probes made for this stream when they read its HEADERS, or NULL. conn is the
+// stream's connection as read from sc.
+static __always_inline const tp_info_t *
+http2_server_kernel_tp(const void *sc, const void *rw, const connection_info_t *conn) {
+    // responseWriter{rws *responseWriterState}, responseWriterState{stream *stream; ...},
+    // stream{sc *serverConn; id uint32; ...}: the leading fields of golang.org/x/net/http2 and of both net/http
+    // copies. The stream naming its own serverConn confirms them.
+    struct {
+        void *sc;
+        u32 id;
+        u8 _pad[4];
+    } stream = {};
+    void *ptr = NULL;
+    if (!rw || bpf_probe_read_user(&ptr, sizeof(ptr), rw) != 0 || !ptr ||
+        bpf_probe_read_user(&ptr, sizeof(ptr), ptr) != 0 || !ptr ||
+        bpf_probe_read_user(&stream, sizeof(stream), ptr) != 0 || stream.sc != sc || !stream.id) {
+        return NULL;
+    }
+
+    http2_conn_stream_t key = {.stream_id = stream.id};
+    key.pid_conn.conn = *conn;
+    sort_connection_info(&key.pid_conn.conn);
+    key.pid_conn.pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+
+    const http2_grpc_request_t *request = bpf_map_lookup_elem(&ongoing_http2_grpc, &key);
+    if (!request) {
+        follow_http2_connection(&key.pid_conn);
+    }
+    return request && request->type == k_event_type_http_request ? &request->tp : NULL;
+}
+
 static __always_inline int http2_server_run_handler(struct pt_regs *ctx, const bool internal_req) {
     void *goroutine_addr = GOROUTINE_PTR(ctx);
     bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
@@ -1547,7 +1678,9 @@ static __always_inline int http2_server_run_handler(struct pt_regs *ctx, const b
     }
 
     http_server_connection_t server = {0};
-    read_server_conn_info(sc + go_offset_of(ot, (go_offset){.v = _sc_conn_pos}), &server.conn);
+    const u64 sc_conn_pos = internal_req ? go_offset_of(ot, (go_offset){.v = _sc_conn_internal_pos})
+                                         : go_offset_of(ot, (go_offset){.v = _sc_conn_pos});
+    read_server_conn_info(sc + sc_conn_pos, &server.conn);
     bpf_map_update_elem(&ongoing_server_connections, &g_key, &server, BPF_ANY);
 
     go_addr_key_t rw_key = {};
@@ -1578,8 +1711,10 @@ static __always_inline int http2_server_run_handler(struct pt_regs *ctx, const b
 
     if (has_request) {
         inv->start_monotime_ns = bpf_ktime_get_ns();
+        const tp_info_t *kernel_tp =
+            g_go_kprobe_goroutines ? http2_server_kernel_tp(sc, rw, &server.conn) : NULL;
         // the traceparent of the HEADERS frame, else what the connection carries, else a new trace
-        server_trace_parent(goroutine_addr, &inv->tp, tp);
+        server_trace_parent(goroutine_addr, &inv->tp, tp, kernel_tp);
     } else if (tp) {
         // only the trace is known: serverHandler.ServeHTTP may still fill the rest in
         bpf_memset(inv, 0, sizeof(*inv));
@@ -1609,27 +1744,6 @@ SEC("uprobe/http2serverConn_runHandler_internal")
 int GUARDED_PROG(obi_uprobe_http2serverConn_runHandler_internal, struct pt_regs *, ctx) {
     bpf_dbg_printk("=== uprobe/http2serverConn_runHandler_internal ===");
     return http2_server_run_handler(ctx, true);
-}
-
-static __always_inline bool find_http_client_request_key(const go_addr_key_t *writer_key,
-                                                         go_addr_key_t *request_key) {
-    enum { k_max_parent_depth = 6 };
-    go_addr_key_t candidate = *writer_key;
-
-    for (u8 attempts = 0; attempts < k_max_parent_depth; attempts++) {
-        if (bpf_map_lookup_elem(&go_ongoing_http_client_requests, &candidate)) {
-            *request_key = candidate;
-            return true;
-        }
-
-        goroutine_metadata *metadata = bpf_map_lookup_elem(&ongoing_goroutines, &candidate);
-        if (!metadata) {
-            return false;
-        }
-        candidate = metadata->parent;
-    }
-
-    return false;
 }
 
 static __always_inline void setup_http2_client_conn(void *goroutine_addr,
@@ -1724,6 +1838,7 @@ static __always_inline void setup_http2_client_conn(void *goroutine_addr,
             if (stream_id && framer) {
                 stream_key_t s_key = {
                     .stream_id = stream_id,
+                    .pid = pid_from_pid_tgid(bpf_get_current_pid_tgid()),
                 };
                 s_key.conn_ptr = (u64)framer;
 
@@ -1736,8 +1851,7 @@ static __always_inline void setup_http2_client_conn(void *goroutine_addr,
     }
 }
 
-SEC("uprobe/http2ClientStreamEncodeAndWriteHeaders")
-int GUARDED_PROG(obi_uprobe_http2ClientStreamEncodeAndWriteHeaders, struct pt_regs *, ctx) {
+static __always_inline int http2_client_stream_headers(struct pt_regs *ctx, const u64 header_pos) {
     if (!g_bpf_header_propagation) {
         return 0;
     }
@@ -1747,13 +1861,13 @@ int GUARDED_PROG(obi_uprobe_http2ClientStreamEncodeAndWriteHeaders, struct pt_re
     http2_header_observation_t observation = {};
 
     void *req = (void *)GO_PARAM2(ctx);
-    off_table_t *ot = get_offsets_table();
-    const u64 header_pos = go_offset_of(ot, (go_offset){.v = _req_header_ptr_pos});
     void *headers = 0;
     if (req && header_pos != (u64)-1 &&
         bpf_probe_read_user(&headers, sizeof(headers), (unsigned char *)req + header_pos) == 0 &&
         headers) {
-        const u64 *request_go = bpf_map_lookup_elem(&header_req_map, &headers);
+        go_addr_key_t headers_key = {};
+        go_addr_key_from_id(&headers_key, headers);
+        const u64 *request_go = bpf_map_lookup_elem(&header_req_map, &headers_key);
         if (request_go) {
             observation.request_go = *request_go;
         }
@@ -1761,6 +1875,23 @@ int GUARDED_PROG(obi_uprobe_http2ClientStreamEncodeAndWriteHeaders, struct pt_re
 
     bpf_map_update_elem(&http2_header_observations, &g_key, &observation, BPF_ANY);
     return 0;
+}
+
+SEC("uprobe/http2ClientStreamEncodeAndWriteHeaders")
+int GUARDED_PROG(obi_uprobe_http2ClientStreamEncodeAndWriteHeaders, struct pt_regs *, ctx) {
+    client_request_layout_t layout;
+    http_client_request_layout(&layout);
+    return http2_client_stream_headers(ctx, layout.header);
+}
+
+// net/http/internal/http2.(*clientStream).encodeAndWriteHeaders: the request is a *ClientRequest
+SEC("uprobe/http2ClientStreamEncodeAndWriteHeaders_internal")
+int GUARDED_PROG(obi_uprobe_http2ClientStreamEncodeAndWriteHeaders_internal,
+                 struct pt_regs *,
+                 ctx) {
+    client_request_layout_t layout;
+    const bool known = http2_client_request_layout((const void *)GO_PARAM2(ctx), &layout);
+    return http2_client_stream_headers(ctx, known ? layout.header : (u64)-1);
 }
 
 SEC("uprobe/http2ClientStreamEncodeAndWriteHeaders_returns")
@@ -1802,7 +1933,21 @@ int GUARDED_PROG(obi_uprobe_http2RoundTrip, struct pt_regs *, ctx) {
     bpf_dbg_printk("=== uprobe/http2RoundTrip ===");
     // we use the usual start helper, just like for normal http calls, but we later save
     // more context, like the streamID
-    roundTripStartHelper(ctx);
+    client_request_layout_t layout;
+    http_client_request_layout(&layout);
+    roundTripStartHelper(ctx, &layout);
+
+    return 0;
+}
+
+// net/http/internal/http2.(*ClientConn).RoundTrip: the request is a *ClientRequest
+SEC("uprobe/http2RoundTrip_internal")
+int GUARDED_PROG(obi_uprobe_http2RoundTrip_internal, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/http2RoundTrip_internal ===");
+    client_request_layout_t layout;
+    if (http2_client_request_layout((const void *)GO_PARAM2(ctx), &layout)) {
+        roundTripStartHelper(ctx, &layout);
+    }
 
     return 0;
 }
@@ -1868,6 +2013,7 @@ on_http2FramerWriteHeaders(struct pt_regs *ctx, off_table_t *ot, u64 stream_id) 
 
     stream_key_t s_key = {
         .stream_id = stream_id,
+        .pid = pid_from_pid_tgid(bpf_get_current_pid_tgid()),
     };
     s_key.conn_ptr = (u64)framer;
 
@@ -1963,7 +2109,7 @@ int GUARDED_PROG(obi_uprobe_golang_http2FramerWriteHeaders, struct pt_regs *, ct
 
     off_table_t *ot = get_offsets_table();
 
-    const u64 stream_id = golang_stream_id(ctx, ot);
+    const u64 stream_id = golang_stream_id(ctx);
 
     if (stream_id == 0) {
         return 0;
@@ -1971,6 +2117,21 @@ int GUARDED_PROG(obi_uprobe_golang_http2FramerWriteHeaders, struct pt_regs *, ct
     bpf_dbg_printk("=== uprobe/golang_http2FramerWriteHeaders ===");
     on_http2FramerWriteHeaders(ctx, ot, stream_id);
 
+    return 0;
+}
+
+// A call to endWrite(framer) made by a copy of WriteHeaders in the client
+SEC("uprobe/http2FramerWriteHeaders_merged")
+int GUARDED_PROG(obi_uprobe_http2FramerWriteHeaders_merged, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation || g_go_h2_write_fail_step) {
+        return 0;
+    }
+
+    off_table_t *ot = get_offsets_table();
+    const u32 stream_id = framer_headers_stream_id(ot, GO_PARAM1(ctx));
+    if (stream_id != 0) {
+        on_http2FramerWriteHeaders(ctx, ot, stream_id);
+    }
     return 0;
 }
 
@@ -1982,8 +2143,11 @@ int GUARDED_PROG(obi_uprobe_net_http2FramerWriteHeaders, struct pt_regs *, ctx) 
 
     off_table_t *ot = get_offsets_table();
 
-    const u64 stream_id = (u64)GO_PARAM2(ctx);
+    const u64 stream_id = golang_stream_id(ctx);
 
+    if (stream_id == 0) {
+        return 0;
+    }
     bpf_dbg_printk("=== uprobe/net_http2FramerWriteHeaders ===");
     on_http2FramerWriteHeaders(ctx, ot, stream_id);
 
@@ -2017,12 +2181,6 @@ make_http2_traceparent_field(unsigned char field[k_h2_tp_hpack_huffman_size], co
     __builtin_memcpy(field + 2, tp_encoded, sizeof(tp_encoded));
     field[2 + sizeof(tp_encoded)] = TP_MAX_VAL_LENGTH;
     make_tp_string(field + 3 + sizeof(tp_encoded), tp);
-}
-
-static __always_inline u32
-http2_frame_stream_id(const unsigned char header[k_h2_frame_header_len]) {
-    return ((u32)(header[5] & 0x7f) << 24) | ((u32)header[6] << 16) | ((u32)header[7] << 8) |
-           header[8];
 }
 
 enum : u32 {
@@ -2345,7 +2503,7 @@ static __always_inline int on_http2FramerWriteHeadersReturns(struct pt_regs *ctx
                 };
                 sort_egress_key(&e_key);
                 tp_info_pid_t *tp_p = bpf_map_lookup_elem(&outgoing_trace_map, &e_key);
-                if (tp_p) {
+                if (tp_p && tp_p->pid == pid_from_pid_tgid(bpf_get_current_pid_tgid())) {
                     tp_p->written = 1;
                 }
             }

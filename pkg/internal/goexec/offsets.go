@@ -18,6 +18,8 @@ type Offsets struct {
 	Funcs  map[string][]FuncOffsets
 	Field  FieldOffsets
 	ITypes map[string]uint64
+	// GoroutineFuncs are the functions the executable starts goroutines with
+	GoroutineFuncs []GoroutineFunc
 }
 
 type FuncOffsets struct {
@@ -27,6 +29,37 @@ type FuncOffsets struct {
 	CallTargets []uint64
 	PadStart    uint64
 	PadOffset   uint64
+	// EmulatedStart is the instruction after the stack check, which each call passes once (FindEmulatedStartOffset);
+	// 0 when absent
+	EmulatedStart uint64
+	// CallSites are, for each direct call to the function found in the executable, the first instruction after
+	// the call that the kernel emulates (no single-step), with the register holding the callee's first result
+	// there; filled only for functions named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS (FindCallSiteReturns)
+	CallSites []CallSite
+	// DirectCalls are the CALL instructions aimed at the function itself; filled only for the functions in
+	// directCallFuncs
+	DirectCalls []DirectCall
+}
+
+// DirectCall is a CALL instruction aimed at a function, in the function named Caller. A probe on it sees the
+// callee's arguments in their registers, and x86 kernels emulate it instead of single-stepping a copy.
+type DirectCall struct {
+	Caller string
+	Offset uint64
+	// After is an instruction past the call, reached with the stack pointer and the goroutine register as the call
+	// left them: the first one x86 kernels emulate too, or else the one right after the call.
+	After uint64
+}
+
+// CallSite is a place where a return probe sees the same state as at the callee's RET: every register but
+// the flags, SP and those written between the call and Offset keeps its value, and Reg ("AX", "BX" or "")
+// holds the callee's first result.
+type CallSite struct {
+	Offset uint64
+	Reg    string
+	// Pristine: no general register is written between the call and Offset, so every result register
+	// still holds what the callee returned
+	Pristine bool
 }
 
 type FieldOffsets map[GoOffset]any
@@ -108,6 +141,14 @@ func inspectOffsets(execElf *exec.FileInfo, in *inspection, funcs []string) (*Of
 	if err != nil {
 		return nil, fmt.Errorf("checking struct members in file %s: %w", execElf.ProExeLinkPath(), err)
 	}
+	if in.mCurg != 0 {
+		structFieldOffsets[RuntimeMCurgPos] = in.mCurg
+	}
+	if in.noModuleList {
+		if err := checkNoModuleListOffsets(found, structFieldOffsets, in.elf.Machine); err != nil {
+			return nil, fmt.Errorf("checking struct members in file %s: %w", execElf.ProExeLinkPath(), err)
+		}
+	}
 
 	itypes, err := in.findInterfaceImpls()
 	if err != nil {
@@ -118,5 +159,7 @@ func inspectOffsets(execElf *exec.FileInfo, in *inspection, funcs []string) (*Of
 		Funcs:  found,
 		Field:  structFieldOffsets,
 		ITypes: itypes,
+
+		GoroutineFuncs: in.goroutineFuncs,
 	}, nil
 }

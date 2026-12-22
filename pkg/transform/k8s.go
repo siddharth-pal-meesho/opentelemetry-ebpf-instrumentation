@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"sync"
 	"time"
 
@@ -216,6 +217,8 @@ type metadataDecorator struct {
 	clusterName string
 	input       <-chan []request.Span
 	output      *msg.Queue[[]request.Span]
+	// attrs is read and written only by nodeLoop's goroutine
+	attrs kubeAttrsCache
 }
 
 func (md *metadataDecorator) nodeLoop(ctx context.Context) {
@@ -223,31 +226,85 @@ func (md *metadataDecorator) nodeLoop(ctx context.Context) {
 	defer md.output.Close()
 	swarms.ForEachInput(ctx, md.input, klog().Debug, func(spans []request.Span) {
 		// in-place decoration and forwarding
+		var memo decorateMemo
 		for i := range spans {
-			md.do(&spans[i])
+			md.decorate(&spans[i], &memo)
 		}
 		md.output.SendCtx(ctx, spans)
 	})
 }
 
 func (md *metadataDecorator) do(span *request.Span) {
-	if podMeta, containerName := md.store.PodContainerByPIDNs(span.Pid.Namespace, span.Pid.HostPID); podMeta != nil {
-		applyKubeMetadata(md.store, &span.Service, podMeta, md.clusterName, containerName)
+	var memo decorateMemo
+	md.decorate(span, &memo)
+}
+
+// decorate decorates the span, asking the store only what memo does not
+// already hold.
+func (md *metadataDecorator) decorate(span *request.Span, memo *decorateMemo) {
+	if podMeta, containerName := memo.podContainer(md.store, span.Pid.Namespace, span.Pid.HostPID); podMeta != nil {
+		md.applyCached(&span.Service, podMeta, containerName)
 	} else if span.Service.Metadata == nil {
 		// do not leave the service attributes map as nil
 		span.Service.Metadata = map[attr.Name]string{}
 	}
 	// override the peer and host names from Kubernetes metadata, if found
 	if span.Host != "" {
-		if name, _, _ := md.store.ServiceNameNamespaceForIP(span.Host); name != "" {
+		if name := memo.serviceName(md.store, span.Host); name != "" {
 			span.HostName = name
 		}
 	}
 	if span.Peer != "" {
-		if name, _, _ := md.store.ServiceNameNamespaceForIP(span.Peer); name != "" {
+		if name := memo.serviceName(md.store, span.Peer); name != "" {
 			span.PeerName = name
 		}
 	}
+}
+
+// decorateMemo holds the store's answers for one batch of spans: a batch's
+// spans mostly come from the same few processes and talk to the same few
+// peers, and a batch is decorated in one go, so each question is asked of the
+// store once per batch.
+type decorateMemo struct {
+	pidKnown  bool
+	pidNs     uint32
+	hostPID   app.PID
+	podMeta   *ikube.CachedObjMeta
+	container string
+
+	ips    [8]ipServiceName
+	ipsLen int
+	ipNext int
+}
+
+type ipServiceName struct {
+	ip, name string
+}
+
+// podContainer is store.PodContainerByPIDNs, answered once per process.
+func (m *decorateMemo) podContainer(store *kube.Store, pidNs uint32, hostPID app.PID) (*ikube.CachedObjMeta, string) {
+	if !m.pidKnown || m.pidNs != pidNs || m.hostPID != hostPID {
+		m.podMeta, m.container = store.PodContainerByPIDNs(pidNs, hostPID)
+		m.pidKnown, m.pidNs, m.hostPID = true, pidNs, hostPID
+	}
+	return m.podMeta, m.container
+}
+
+// serviceName is the name store.ServiceNameNamespaceForIP gives the address,
+// answered once per address among the last few the batch asked about.
+func (m *decorateMemo) serviceName(store *kube.Store, ip string) string {
+	for i := 0; i < m.ipsLen; i++ {
+		if m.ips[i].ip == ip {
+			return m.ips[i].name
+		}
+	}
+	name, _, _ := store.ServiceNameNamespaceForIP(ip)
+	m.ips[m.ipNext] = ipServiceName{ip: ip, name: name}
+	m.ipNext = (m.ipNext + 1) % len(m.ips)
+	if m.ipsLen < len(m.ips) {
+		m.ipsLen++
+	}
+	return name
 }
 
 type PodEventType int
@@ -536,27 +593,50 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 		klog().Debug("pod metadata for is nil. Ignoring decoration", "meta", meta)
 		return false
 	}
-	topOwner := ikube.TopOwner(meta.Meta.Pod)
+	applyKubeIdentity(store, s, meta, containerName)
+	// Service Instance ID follows OTEL collector conventions (grafana/k8s-monitoring-helm#942)
+	s.UID.Instance = meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName
+	s.Metadata = kubeMetadataMap(s.Metadata, meta, clusterName, containerName)
+	return true
+}
+
+// applyCached decorates like applyKubeMetadata, sharing one attribute map
+// (and instance name) among all the spans of a container.
+func (md *metadataDecorator) applyCached(s *svc.Attrs, meta *ikube.CachedObjMeta, containerName string) {
+	if meta.Meta.Pod == nil {
+		klog().Debug("pod metadata for is nil. Ignoring decoration", "meta", meta)
+		return
+	}
+	e := md.attrs.get(s.Metadata, meta, md.clusterName, containerName, func() (string, string) {
+		return md.store.ServiceNameNamespaceForMetadata(meta.Meta, containerName)
+	})
+	setKubeIdentity(s, meta, e.name, e.namespace)
+	s.UID.Instance, s.Metadata = e.instance, e.built
+}
+
+// applyKubeIdentity sets the service name, namespace and host name from the pod.
+func applyKubeIdentity(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMeta, containerName string) {
 	name, namespace := store.ServiceNameNamespaceForMetadata(meta.Meta, containerName)
+	setKubeIdentity(s, meta, name, namespace)
+}
+
+func setKubeIdentity(s *svc.Attrs, meta *ikube.CachedObjMeta, name, namespace string) {
 	if s.AutoName() {
 		s.UID.Name = name
 	}
 	if s.UID.Namespace == "" || s.AutoNamespace() {
 		s.UID.Namespace = namespace
 	}
-	// overriding the Instance here will avoid reusing the OTEL resource reporter
-	// if the application/process was discovered and reported information
-	// before the kubernetes metadata was available
-	// (related issue: https://github.com/grafana/beyla/issues/1124)
-	// Service Instance ID is set according to OTEL collector conventions:
-	// (related issue: https://github.com/grafana/k8s-monitoring-helm/issues/942)
-	s.UID.Instance = meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName
+	s.HostName = meta.Meta.Name
+}
 
+// kubeMetadataMap returns a new map with the process attributes in src plus the
+// pod, container, owner and resource attributes.
+func kubeMetadataMap(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string) map[attr.Name]string {
+	topOwner := ikube.TopOwner(meta.Meta.Pod)
 	// sized for the pod and owner entries below, so it is built without growing
-	m := make(map[attr.Name]string, len(s.Metadata)+len(meta.OTELResourceMeta)+12)
-	if s.Metadata != nil {
-		maps.Copy(m, s.Metadata)
-	}
+	m := make(map[attr.Name]string, len(src)+len(meta.OTELResourceMeta)+12)
+	maps.Copy(m, src)
 	m[attr.K8sNamespaceName] = meta.Meta.Namespace
 	m[attr.K8sPodName] = meta.Meta.Name
 	m[attr.K8sContainerName] = containerName
@@ -582,10 +662,62 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 	}
 
 	maps.Copy(m, meta.OTELResourceMeta)
+	return m
+}
 
-	s.Metadata = m
-	s.HostName = meta.Meta.Name
-	return true
+// kubeAttrsMax bounds the containers kubeAttrsCache remembers: a node runs far
+// fewer, and the cache starts over when pod churn fills it.
+const kubeAttrsMax = 2048
+
+// kubeAttrsCache keeps, for each container, the attribute map, instance name and
+// service name and namespace its spans get. Each map is built once from the pod
+// record and the process attributes, and shared read-only by those spans: no
+// later pipeline stage writes into a span's service metadata. The service name
+// of a pod record depends only on that record and the container name. A pod
+// change brings a new pod record, and a process attribute change a new or
+// longer map, so either builds anew.
+type kubeAttrsCache struct {
+	entries map[kubeAttrsKey]kubeAttrsEntry
+}
+
+type kubeAttrsKey struct {
+	meta      *ikube.CachedObjMeta
+	container string
+}
+
+type kubeAttrsEntry struct {
+	src       map[attr.Name]string
+	srcLen    int
+	cluster   string
+	instance  string
+	built     map[attr.Name]string
+	name      string
+	namespace string
+}
+
+// get returns the container's entry, building it on a miss with serviceName
+// giving the service name and namespace.
+func (c *kubeAttrsCache) get(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string, serviceName func() (string, string)) kubeAttrsEntry {
+	k := kubeAttrsKey{meta: meta, container: containerName}
+	if e, ok := c.entries[k]; ok && sameMap(e.src, src) && e.srcLen == len(src) && e.cluster == clusterName {
+		return e
+	}
+	if c.entries == nil || len(c.entries) >= kubeAttrsMax {
+		c.entries = make(map[kubeAttrsKey]kubeAttrsEntry, 64)
+	}
+	e := kubeAttrsEntry{
+		src: src, srcLen: len(src), cluster: clusterName,
+		instance: meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName,
+		built:    kubeMetadataMap(src, meta, clusterName, containerName),
+	}
+	e.name, e.namespace = serviceName()
+	c.entries[k] = e
+	return e
+}
+
+// sameMap tells whether a and b are the same map (not just equal contents).
+func sameMap(a, b map[attr.Name]string) bool {
+	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
 func OwnerLabelName(kind string) attr.Name {

@@ -893,7 +893,7 @@ func TestValidPathRequiresAbsolutePath(t *testing.T) {
 		"/",
 	}
 	for _, p := range valid {
-		assert.True(t, validPath.MatchString(p), p)
+		assert.True(t, validPath(p), p)
 	}
 
 	invalid := []string{
@@ -904,7 +904,7 @@ func TestValidPathRequiresAbsolutePath(t *testing.T) {
 		"grpc-timeout",
 	}
 	for _, p := range invalid {
-		assert.False(t, validPath.MatchString(p), p)
+		assert.False(t, validPath(p), p)
 	}
 }
 
@@ -1351,10 +1351,136 @@ func TestDuplicateCompletionIsIgnored(t *testing.T) {
 }
 
 func TestPendingStreamStateIsBounded(t *testing.T) {
+	before := h2StreamBudget.Load()
 	h2c := getOrInitH2Conn(mustLRU(t, 1), 1060)
-	for streamID := uint32(1); streamID <= maxPendingH2Streams*3; streamID += 2 {
-		getOrInitH2Stream(h2c, streamID)
-		require.LessOrEqual(t, len(h2c.streams), maxPendingH2Streams)
+	for streamID := uint32(1); streamID <= maxPendingH2Streams*6; streamID += 2 {
+		stream := getOrInitH2Stream(h2c, streamID)
+		if len(h2c.streams) > maxPendingH2Streams || h2c.streams[streamID] != stream {
+			t.Fatalf("stream %d: %d streams kept", streamID, len(h2c.streams))
+		}
+		// the latest are the ones kept
+		if recent := streamID - maxPendingH2Streams/2; streamID > maxPendingH2Streams && h2c.streams[recent] == nil {
+			t.Fatalf("stream %d: %d is forgotten", streamID, recent)
+		}
+	}
+	h2c.dropStreams()
+	require.Empty(t, h2c.streams)
+	require.Equal(t, before, h2StreamBudget.Load(), "what a connection took it gives back")
+}
+
+// What connections keep beyond their own share is bounded over all of them.
+func TestPendingStreamsShareABudget(t *testing.T) {
+	before := h2StreamBudget.Load()
+	defer h2StreamBudget.Store(before)
+	h2StreamBudget.Store(100)
+
+	conns := mustLRU(t, 3)
+	greedy := getOrInitH2Conn(conns, 1)
+	for id := range uint32(minPendingH2Streams + 100) {
+		getOrInitH2Stream(greedy, 2*id+1)
+	}
+	require.Len(t, greedy.streams, minPendingH2Streams+100)
+	require.Zero(t, h2StreamBudget.Load())
+
+	// with the budget used up, a connection still has its own share
+	other := getOrInitH2Conn(conns, 2)
+	for id := range uint32(minPendingH2Streams) {
+		getOrInitH2Stream(other, 2*id+1)
+	}
+	require.Len(t, other.streams, minPendingH2Streams)
+	getOrInitH2Stream(other, 2*minPendingH2Streams+1)
+	require.Len(t, other.streams, minPendingH2Streams/2+1, "the older half makes room")
+	require.NotContains(t, other.streams, uint32(1))
+	require.Contains(t, other.streams, uint32(2*minPendingH2Streams-1))
+
+	// one more than it can keep: the older half goes, and gives back what it took
+	getOrInitH2Stream(greedy, 9999)
+	require.Len(t, greedy.streams, (minPendingH2Streams+100)/2+1)
+	require.EqualValues(t, 100, h2StreamBudget.Load())
+	require.Zero(t, greedy.budgeted)
+}
+
+// Streams the server never answers, as calls cancelled at a deadline, go after
+// h2UnansweredGens sweeps, giving back what they took of the shared budget; an
+// answered stream stays until it ends, and an idle connection's maps start
+// again small.
+func TestSweepForgetsUnansweredStreams(t *testing.T) {
+	before := h2StreamBudget.Load()
+	conns := mustLRU(t, 4)
+	var sweeper h2Sweeper
+	h2c := getOrInitH2Conn(conns, 1)
+	for id := range uint32(minPendingH2Streams + 10) {
+		getOrInitH2Stream(h2c, 2*id+1)
+	}
+	h2c.streams[1].responseSeen = true
+	require.Equal(t, 10, h2c.budgeted)
+
+	for range h2UnansweredGens - 1 {
+		sweeper.gen++
+		h2c.sweep(sweeper.gen)
+	}
+	require.Len(t, h2c.streams, minPendingH2Streams+10, "not yet")
+	h2c.stamp(getOrInitH2Stream(h2c, 9999), sweeper.gen)
+	sweeper.gen++
+	h2c.sweep(sweeper.gen)
+	require.Len(t, h2c.streams, 2)
+	require.Contains(t, h2c.streams, uint32(1), "answered")
+	require.Contains(t, h2c.streams, uint32(9999), "kept a sweep ago")
+	require.Zero(t, h2c.budgeted)
+	require.Equal(t, before, h2StreamBudget.Load())
+	require.False(t, h2c.small, "it still has streams")
+	require.Equal(t, sweeper.gen-1, h2c.oldest, "the oldest unanswered stream left")
+
+	// idle and empty: its maps are made again
+	clear(h2c.streams)
+	h2c.completed[3] = struct{}{}
+	h2c.sweep(sweeper.gen)
+	require.True(t, h2c.small)
+	require.Empty(t, h2c.completed)
+	require.NotNil(t, h2c.streams)
+
+	// the clock is read once per h2SweepCheck new streams; the first read sweeps
+	other := getOrInitH2Conn(conns, 2)
+	getOrInitH2Stream(other, 1)
+	for range h2SweepCheck - 1 {
+		sweeper.tick(conns)
+	}
+	gen := sweeper.gen
+	sweeper.tick(conns)
+	require.Equal(t, gen+1, sweeper.gen)
+	for range h2SweepCheck {
+		sweeper.tick(conns)
+	}
+	require.Equal(t, gen+1, sweeper.gen, "h2SweepEvery has not passed")
+}
+
+// A sweep of a full cache: 10,240 connections with 128 streams each. young:
+// none old enough to look at (the usual sweep); answered: every stream looked
+// at, none forgotten (all of them long streams the server answered).
+func BenchmarkH2SweepFullCache(b *testing.B) {
+	for _, bc := range []struct {
+		name     string
+		gen      uint32
+		answered bool
+	}{{"young", 1, false}, {"answered", h2UnansweredGens, true}} {
+		b.Run(bc.name, func(b *testing.B) {
+			conns, _ := lru.NewWithEvict(1024*10, func(_ uint64, conn *h2Connection) { conn.dropStreams() })
+			for c := range uint64(1024 * 10) {
+				h2c := getOrInitH2Conn(conns, c+1)
+				for id := range uint32(minPendingH2Streams) {
+					stream := getOrInitH2Stream(h2c, 2*id+1)
+					h2c.stamp(stream, 0)
+					stream.responseSeen = bc.answered
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, h2c := range conns.Values() {
+					h2c.sweep(bc.gen)
+				}
+			}
+		})
 	}
 }
 

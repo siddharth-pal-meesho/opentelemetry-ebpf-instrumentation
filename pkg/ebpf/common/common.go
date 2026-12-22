@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +40,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 )
 
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -target $BPF_TARGETS -type protocol_type -type event_type -type http_request_trace_t -type sql_request_trace_t -type http_info_t -type connection_info_t -type http2_grpc_request_t -type tcp_req_t -type kafka_client_req_t -type kafka_go_req_t -type redis_client_req_t -type tcp_large_buffer_t -type otel_span_t -type channel_link_trace_t -type go_auto_span_t -type mongo_go_client_req_t -type dns_req_t -type node_span_event_t -type process_event_t -type pid_namespace_mode -type valid_pids_size -type ringbuf_write_stats_t -type ringbuf_id -type sampler_t -type exception_event_header_t -type exception_runtime -type exception_owner -type pid_info_t -type python_exception_payload_t -type python_exception_flags Bpf ../../../bpf/common/common.c -- -I../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -target $BPF_TARGETS -type protocol_type -type event_type -type http_request_trace_t -type sql_request_trace_t -type http_info_t -type connection_info_t -type http2_grpc_request_t -type http2_batch_t -type http2_batch_item_t -type http2_batch_end_t -type tcp_req_t -type kafka_client_req_t -type kafka_go_req_t -type redis_client_req_t -type tcp_large_buffer_t -type otel_span_t -type channel_link_trace_t -type go_auto_span_t -type mongo_go_client_req_t -type dns_req_t -type node_span_event_t -type process_event_t -type pid_namespace_mode -type valid_pids_size -type ringbuf_write_stats_t -type ringbuf_id -type sampler_t -type exception_event_header_t -type exception_runtime -type exception_owner -type pid_info_t -type python_exception_payload_t -type python_exception_flags Bpf ../../../bpf/common/common.c -- -I../../../bpf
 
 // HTTPRequestTrace contains information from an HTTP request as directly received from the
 // eBPF layer. This contains low-level C structures for accurate binary read from ring buffer.
@@ -99,6 +99,7 @@ const (
 	EventNodeSpan                  = uint8(BpfEventTypeK_eventTypeNodeSpan)               // OTel API manual span from the Node.js span bridge
 	EventTypeKHTTP2RequestHeaders  = uint8(BpfEventTypeK_eventTypeK_http2RequestHeaders)  // Internal request HPACK observation
 	EventTypeKHTTP2ResponseHeaders = uint8(BpfEventTypeK_eventTypeK_http2ResponseHeaders) // Internal response HPACK observation
+	EventTypeKHTTP2Batch           = uint8(BpfEventTypeK_eventTypeK_http2Batch)           // all that one send or read holds of HTTP/2
 	EventTypeNodejsGC              = uint8(BpfEventTypeK_eventTypeNodejsGc)               // Node.js/V8 garbage-collection cycle
 	EventTypeNodejsHeapSpace       = uint8(BpfEventTypeK_eventTypeNodejsHeapSpace)        // Node.js/V8 heap-space sample
 	EventTypePythonRuntimeMetric   = uint8(BpfEventTypeK_eventTypePythonRuntimeMetrics)   // Python GC counters
@@ -173,6 +174,43 @@ type ProbeDesc struct {
 
 	// Skip is set when an optional uprobe symbol was not resolved.
 	Skip bool
+
+	// CallSiteReg, for a function named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS, says where End reads the
+	// function's first result at a call site (goexec.CallSite.Reg): "AX" or "BX" (sites keeping it there),
+	// "any" (End reads no result register) or "" (only sites where no register changed since the call).
+	// End then runs at the matching call sites only.
+	CallSiteReg string
+
+	// StandIn, when set, makes Start stand in for the probe of another function; see StandIn.
+	StandIn *StandIn
+}
+
+// StandIn describes a probe that takes the place of the probe on function For where the compiler copied For into
+// its callers, as profile-guided builds do: such a copy never runs For's own body. The probe runs at direct calls
+// to its own symbol, sees that symbol's arguments, and is not attached to the symbol's body.
+type StandIn struct {
+	// For is the function the compiler copied. The probe runs only in programs where it did.
+	For string
+	// Into names the callers whose copies count, or prefixes of them ending in '*'. Empty means any.
+	Into []string
+	// OnlyForCalls names functions that only For, or one another, call directly: any other direct call to them is
+	// made by a copy of For. Without it, a caller in Into that makes the probed call and does not call For holds one.
+	OnlyForCalls []string
+	// In names the functions whose calls are probed once OnlyForCalls shows a copy, written like Into, which it
+	// defaults to.
+	In []string
+	// NotIn names callers that are neither probed nor hold a copy.
+	NotIn []string
+	// Replaces is set when the probed calls also cover For's own body, whose probe is then left out.
+	Replaces bool
+}
+
+// MatchesFunc reports whether one of patterns, function names or prefixes ending in '*', matches name.
+func MatchesFunc(patterns []string, name string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		prefix, isPrefix := strings.CutSuffix(pattern, "*")
+		return name == pattern || isPrefix && strings.HasPrefix(name, prefix)
+	})
 }
 
 // GoProbe associates an ordered Go symbol with the eBPF program attached to it.
@@ -335,9 +373,17 @@ type pendingGoHTTPClientKey struct {
 }
 
 type EBPFParseContext struct {
-	protocolDebug               bool
-	h2c                         *lru.Cache[uint64, *h2Connection]
-	h2frames                    h2CaptureFrames
+	protocolDebug bool
+	h2c           *lru.Cache[uint64, *h2Connection]
+	h2frames      h2CaptureFrames
+	h2batch       h2BatchScratch
+	h2fields      h2FieldScratch
+	// h2cLast is the connection the latest h2c lookup returned (h2Conn)
+	h2cLast   *h2Connection
+	h2cLastID uint64
+	// extras are the extra spans waiting for ExtraSpans when collectExtras is set
+	extras                      []request.Span
+	collectExtras               bool
 	redisDBCache                *simplelru.LRU[BpfConnectionInfoT, int]
 	couchbaseBucketCache        *simplelru.LRU[BpfConnectionInfoT, CouchbaseBucketInfo]
 	largeBuffers                *expirable.LRU[largeBufferKey, *largebuf.LargeBuffer]
@@ -360,6 +406,9 @@ type EBPFParseContext struct {
 	discardPendingGoHTTPClients atomic.Bool
 	emitSpans                   func([]request.Span)
 	stopEmitting                context.CancelFunc
+
+	// h2sweep forgets streams nothing will end
+	h2sweep h2Sweeper
 }
 
 // sharedForwarder is implemented by ringBufForwarder[T] so that
@@ -451,7 +500,7 @@ func NewEBPFParseContext(cfg *config.EBPFTracer, spansChan *msg.Queue[[]request.
 		emitSpans                  func([]request.Span)
 	)
 
-	h2c, _ := lru.New[uint64, *h2Connection](1024 * 10)
+	h2c, _ := lru.NewWithEvict(1024*10, func(_ uint64, conn *h2Connection) { conn.dropStreams() })
 	largeBuffers := expirable.NewLRU[largeBufferKey, *largebuf.LargeBuffer](1024, nil, 5*time.Minute)
 	postgresNamespaces, _ := simplelru.NewLRU[BpfConnectionInfoT, postgresNamespace](4096, nil)
 	mysqlConns, _ := simplelru.NewLRU[BpfConnectionInfoT, mysqlConnInfo](4096, nil)
@@ -598,6 +647,38 @@ func detachExtraSpans(spans []request.Span) {
 	}
 }
 
+// CollectExtraSpans makes the extra spans the parsing goroutine finds wait in
+// the context for ExtraSpans, which the tracer calls for every group of
+// records it parsed, so they join that group's batch instead of being sent on
+// their own.
+func (ctx *EBPFParseContext) CollectExtraSpans() {
+	ctx.collectExtras = true
+}
+
+// ExtraSpans returns the extra spans waiting since the last call and forgets
+// them. The slice is the context's own: it is valid until the next record is
+// parsed.
+func (ctx *EBPFParseContext) ExtraSpans() []request.Span {
+	spans := ctx.extras
+	ctx.extras = ctx.extras[:0]
+	return spans
+}
+
+// emitBatchSpans is emitExtraSpans for the goroutine that parses events: when
+// the tracer collects extra spans, they wait for its next batch. spans may be
+// scratch the caller reuses: they are copied either way.
+func (ctx *EBPFParseContext) emitBatchSpans(spans []request.Span) {
+	if ctx == nil || ctx.emitSpans == nil || len(spans) == 0 {
+		return
+	}
+	ctx.finalizeSpans(spans)
+	if ctx.collectExtras {
+		ctx.extras = append(ctx.extras, spans...)
+		return
+	}
+	ctx.emitSpans(append([]request.Span(nil), spans...))
+}
+
 func (ctx *EBPFParseContext) emitExtraSpans(spans ...request.Span) {
 	if ctx == nil || ctx.emitSpans == nil || len(spans) == 0 {
 		return
@@ -686,6 +767,9 @@ func ReadBPFTraceAsSpan(parseCtx *EBPFParseContext, cfg *config.EBPFTracer, reco
 		return finalizeParsedSpan(parseCtx, span, ignore, err)
 	case EventTypeKHTTP2RequestHeaders, EventTypeKHTTP2ResponseHeaders:
 		return request.Span{}, true, ReadHTTP2HeaderEvent(parseCtx, record, filter)
+	case EventTypeKHTTP2Batch:
+		span, ignore, err := ReadHTTP2BatchIntoSpan(parseCtx, record, filter)
+		return finalizeParsedSpan(parseCtx, span, ignore, err)
 	case EventTypeTCP:
 		span, ignore, err := ReadTCPRequestIntoSpan(parseCtx, cfg, record, filter)
 		return finalizeParsedSpan(parseCtx, span, ignore, err)
@@ -886,6 +970,16 @@ func FixupSpec(spec *ebpf.CollectionSpec, overrideKernelVersion bool) {
 		if _, ok := spec.Programs["obi_protocol_http_inherit_tp"]; ok {
 			spec.Programs["obi_protocol_http_inherit_tp"] = dummy
 		}
+
+		// the HTTP/2 walk of a whole send; obi_protocol_http2_grpc_frames reads
+		// the start of it on these kernels
+		for _, name := range []string{
+			"obi_protocol_http2_walk", "obi_protocol_http2_walk_dropped", "obi_protocol_http2_walk_starts",
+		} {
+			if _, ok := spec.Programs[name]; ok {
+				spec.Programs[name] = dummy
+			}
+		}
 	}
 
 	// Slot dummies in place of the legacy programs we already moved, so the
@@ -950,23 +1044,7 @@ func cstr(chars []uint8) string {
 }
 
 func (connInfo *BPFConnInfo) reqHostInfo() (source, target string) {
-	src := make(net.IP, net.IPv6len)
-	dst := make(net.IP, net.IPv6len)
-	copy(src, connInfo.S_addr[:])
-	copy(dst, connInfo.D_addr[:])
-
-	srcStr := src.String()
-	dstStr := dst.String()
-
-	if src.IsUnspecified() {
-		srcStr = ""
-	}
-
-	if dst.IsUnspecified() {
-		dstStr = ""
-	}
-
-	return srcStr, dstStr
+	return ipText(&connInfo.S_addr), ipText(&connInfo.D_addr)
 }
 
 func isClientEvent(et uint8) bool {

@@ -16,6 +16,7 @@
 
 #include <maps/active_ssl_read_args.h>
 #include <maps/active_ssl_write_args.h>
+#include <maps/process_uses.h>
 
 #include <pid/pid.h>
 
@@ -50,6 +51,7 @@ int BPF_UPROBE_GUARDED(obi_uprobe_ssl_read, void *ssl, const void *buf, int num)
     args.ssl = (u64)ssl;
     args.flags = 0;
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_read_args, &id, &args, BPF_ANY);
     bpf_map_update_elem(&ssl_to_pid_tid,
                         &ssl_key,
@@ -69,12 +71,16 @@ int BPF_URETPROBE_GUARDED(obi_uretprobe_ssl_read, int ret) {
 
     bpf_dbg_printk("=== uretprobe SSL_read id=%d ===", id);
 
-    ssl_args_t *args = bpf_map_lookup_elem(&active_ssl_read_args, &id);
-
+    const ssl_args_t *saved = bpf_map_lookup_elem(&active_ssl_read_args, &id);
+    if (!saved) {
+        return 0;
+    }
+    // copied first: a removed entry may be reused by another CPU at once
+    ssl_args_t args = *saved;
     bpf_map_delete_elem(&active_ssl_read_args, &id);
 
     // must be last in the function, doesn't return
-    handle_ssl_buf(ctx, id, args, ret, TCP_RECV);
+    handle_ssl_buf(ctx, id, &args, ret, TCP_RECV);
     return 0;
 }
 
@@ -107,6 +113,7 @@ int BPF_UPROBE_GUARDED(obi_uprobe_ssl_read_ex,
     args.len_ptr = (u64)readbytes;
     args.flags = 0;
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_read_args, &id, &args, BPF_ANY);
     bpf_map_update_elem(&ssl_to_pid_tid,
                         &ssl_key,
@@ -143,9 +150,10 @@ int BPF_URETPROBE_GUARDED(obi_uretprobe_ssl_read_ex, int ret) {
     size_t read_len = 0;
     bpf_probe_read_user(&read_len, sizeof(read_len), (void *)args->len_ptr);
 
+    ssl_args_t taken = *args;
     bpf_map_delete_elem(&active_ssl_read_args, &id);
     // must be last in the function, doesn't return
-    handle_ssl_buf(ctx, id, args, ssl_size_to_int(read_len), TCP_RECV);
+    handle_ssl_buf(ctx, id, &taken, ssl_size_to_int(read_len), TCP_RECV);
     return 0;
 }
 
@@ -170,6 +178,7 @@ int BPF_UPROBE_GUARDED(obi_uprobe_ssl_write, void *ssl, const void *buf, int num
     args.ssl = (u64)ssl;
     args.flags = 0;
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_write_args, &id, &args, BPF_ANY);
 
     return 0;
@@ -221,6 +230,7 @@ int BPF_UPROBE_GUARDED(obi_uprobe_ssl_write_ex,
     args.len_ptr = (u64)written;
     args.flags = 0;
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_write_args, &id, &args, BPF_ANY);
 
     return 0;
@@ -251,6 +261,7 @@ int BPF_UPROBE_GUARDED(obi_uprobe_ssl_write_ex2,
     args.len_ptr = (u64)written;
     args.flags = 0;
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_write_args, &id, &args, BPF_ANY);
 
     return 0;

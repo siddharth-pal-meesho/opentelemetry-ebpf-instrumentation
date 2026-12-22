@@ -24,6 +24,7 @@
 #include <common/runtime.h>
 #include <common/sampling.h>
 #include <common/scratch_mem.h>
+#include <common/ssl_connection.h>
 #include <common/trace_helpers.h>
 #include <common/trace_lifecycle.h>
 #include <common/trace_parent.h>
@@ -45,6 +46,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/connection_tracker.h>
 #include <maps/ongoing_http.h>
+#include <maps/process_uses.h>
 #include <maps/tp_info_mem.h>
 #include <maps/tp_char_buf_mem.h>
 
@@ -173,7 +175,7 @@ finish_http(http_info_t *info, pid_connection_info_t *pid_conn, const trace_key_
         bpf_map_delete_elem(&ongoing_http, pid_conn);
     }
 
-    bpf_map_delete_elem(&active_ssl_connections, pid_conn);
+    ssl_request_done(pid_conn);
 }
 
 static __always_inline u64 http_response_bytes_from_sock(struct sock *sk, u8 type) {
@@ -413,6 +415,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     if (info->type == k_event_type_http_request) {
+        note_process_use(k_uses_delayed_responses);
         info->delayed = 1;
         mark_http_server_thread_trace_response_sent(info);
         if (high_request_volume && !info->ssl) {
@@ -427,6 +430,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     bpf_dbg_printk("Delaying finish http for large request, orig_len=%d", orig_len);
+    note_process_use(k_uses_delayed_responses);
     info->delayed = 1;
 }
 
@@ -583,6 +587,9 @@ commit_http_tp(call_protocol_args_t *args, http_connection_metadata_t *meta, tp_
 
     const u32 type = trace_type_from_meta(meta);
     set_trace_info_for_connection(&args->pid_conn.conn, type, tp_p);
+    if (meta->type == k_event_type_http_request) {
+        note_go_http1_server_tp(&tp_p->tp);
+    }
     // TODO: If the user code setup traceparent manually, don't interfere and add
     // something else with TC L7. The main challenge is that with kprobes, the
     // sock_msg program has already punched a hole in the HTTP headers and has made
@@ -606,6 +613,7 @@ static __always_inline void resolve_wire_client_parent(call_protocol_args_t *arg
     http_info_t *info = bpf_map_lookup_elem(&ongoing_http, &args->pid_conn);
     if (info) {
         info->parent_status = status;
+        info->parent_from_wire = 1;
     }
 }
 
@@ -769,6 +777,7 @@ static __always_inline void inherit_http1_server_traceparent(const call_protocol
     if (goroutine_tp) {
         *goroutine_tp = info->tp;
     }
+    note_go_http1_server_tp(&info->tp);
 
     if (http_server_index_enabled()) {
         unindex_http_server_trace_id(args->pid_conn.pid, previous_trace_id, info->tp.span_id);
@@ -1186,8 +1195,11 @@ static __always_inline int __obi_continue_protocol_http(struct pt_regs *ctx,
     // info about this transaction keep that, don't parse headers. Istio
     // for example can forward headers as-is, which can give us a stale
     // value.
+    // With OTEL_EBPF_GO_KPROBE_SPANS callers do write it under TLS, so the
+    // request's own header decides, as on a plain connection.
     if (meta) {
-        if (meta->type == k_event_type_http_request && found_tp && args->ssl) {
+        if (meta->type == k_event_type_http_request && found_tp && args->ssl &&
+            !g_go_kprobe_goroutines) {
             bpf_dbg_printk("skipping headers parsing because of existing tp info for SSL call");
             args->skip_tp_parsing = 1;
         }

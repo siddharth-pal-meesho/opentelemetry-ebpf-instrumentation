@@ -19,10 +19,12 @@
 
 #include <common/common.h>
 #include <common/globals.h>
+#include <maps/ongoing_http2_grpc.h>
 #include <common/go_grpc_client_conn.h>
 #include <common/grpc_h2_owned_stream.h>
 #include <common/h2_defs.h>
 #include <common/preempt_guard.h>
+#include <common/protocol_http2_helpers.h>
 #include <common/ringbuf.h>
 #include <common/scratch_mem.h>
 #include <common/strings.h>
@@ -250,6 +252,9 @@ static __always_inline void grpc_server_conn_info(void *tr, connection_info_t *c
     void *conn_type = NULL;
     void *conn_ptr = NULL;
     void *conn_iface = (void *)(tr + go_offset_of(ot, (go_offset){.v = _grpc_st_conn_pos}));
+    if (tcp_conn_info_from_iface(conn_iface, conn, true)) {
+        return;
+    }
     bpf_probe_read_user(&conn_type, sizeof(conn_type), conn_iface);
     bpf_probe_read_user(&conn_ptr, sizeof(conn_ptr), conn_iface + k_go_iface_data_offset);
 
@@ -323,6 +328,7 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
     if (stream_ptr) {
         void *st_ptr = 0;
         void *tp_ptr = 0;
+        const tp_info_t *kernel_tp = NULL;
         // Read the embedded object ptr
         bpf_probe_read(&st_ptr, sizeof(st_ptr), (void *)(stream_ptr + st_offset + sizeof(void *)));
 
@@ -336,12 +342,28 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
                 (void *)(stream_stream_ptr +
                          go_offset_of(ot, (go_offset){.v = _grpc_transport_stream_id_pos})));
             if (stream_id) {
-                stream_key_t sk = {.conn_ptr = (u64)st_ptr, .stream_id = stream_id};
+                stream_key_t sk = {
+                    .conn_ptr = (u64)st_ptr, .stream_id = stream_id, .pid = (u32)g_key.pid};
                 tp_info_t *stream_tp = bpf_map_lookup_elem(&ongoing_grpc_server_stream_tps, &sk);
                 if (stream_tp && valid_trace(stream_tp->trace_id)) {
                     tp_ptr = stream_tp;
                 }
                 bpf_map_delete_elem(&ongoing_grpc_server_stream_tps, &sk);
+
+                if (g_go_kprobe_goroutines) {
+                    // the kernel probes made this stream's server span when they read its HEADERS
+                    http2_conn_stream_t k_key = {.stream_id = stream_id};
+                    grpc_server_conn_info(st_ptr, &k_key.pid_conn.conn);
+                    sort_connection_info(&k_key.pid_conn.conn);
+                    k_key.pid_conn.pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+                    const http2_grpc_request_t *k_req =
+                        bpf_map_lookup_elem(&ongoing_http2_grpc, &k_key);
+                    if (!k_req) {
+                        follow_http2_connection(&k_key.pid_conn);
+                    } else if (k_req->type == k_event_type_http_request) {
+                        kernel_tp = &k_req->tp;
+                    }
+                }
 
                 const grpc_authority_t *authority =
                     bpf_map_lookup_elem(&grpc_server_stream_authority, &sk);
@@ -352,7 +374,7 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
             }
         }
 
-        server_trace_parent(goroutine_addr, &invocation.tp, tp_ptr);
+        server_trace_parent(goroutine_addr, &invocation.tp, tp_ptr, kernel_tp);
     }
 
     if (bpf_map_update_elem(&ongoing_grpc_server_requests, &g_key, &invocation, BPF_ANY)) {
@@ -395,7 +417,8 @@ int GUARDED_PROG(obi_uprobe_http2Server_operateHeaders, struct pt_regs *, ctx) {
     process_meta_frame_headers(frame, &t.tp);
 
     bpf_map_update_elem(&ongoing_grpc_operate_headers, &g_key, &tr, BPF_ANY);
-    bpf_map_update_elem(&ongoing_grpc_transports, &tr, &t, BPF_ANY);
+    const go_addr_key_t tr_key = {.pid = g_key.pid, .addr = (u64)tr};
+    bpf_map_update_elem(&ongoing_grpc_transports, &tr_key, &t, BPF_ANY);
 
     // Per-stream tp avoids last-writer-wins on the per-transport entry.
     // MetaHeadersFrame.HeadersFrame is *HeadersFrame at offset 0;
@@ -407,7 +430,8 @@ int GUARDED_PROG(obi_uprobe_http2Server_operateHeaders, struct pt_regs *, ctx) {
             u32 stream_id = 0;
             bpf_probe_read(&stream_id, sizeof(stream_id), (unsigned char *)headers_frame + 8);
             if (stream_id) {
-                stream_key_t k = {.conn_ptr = (u64)tr, .stream_id = stream_id};
+                stream_key_t k = {
+                    .conn_ptr = (u64)tr, .stream_id = stream_id, .pid = (u32)g_key.pid};
                 if (valid_trace(t.tp.trace_id)) {
                     bpf_map_update_elem(&ongoing_grpc_server_stream_tps, &k, &t.tp, BPF_ANY);
                 }
@@ -443,7 +467,8 @@ int GUARDED_PROG(obi_uprobe_server_handler_transport_handle_streams, struct pt_r
             };
             t.conn = conn->conn;
 
-            bpf_map_update_elem(&ongoing_grpc_transports, &tr, &t, BPF_ANY);
+            const go_addr_key_t tr_key = {.pid = g_key.pid, .addr = (u64)tr};
+            bpf_map_update_elem(&ongoing_grpc_transports, &tr_key, &t, BPF_ANY);
         }
     }
 
@@ -524,7 +549,8 @@ int GUARDED_PROG(obi_uprobe_server_handleStream_return, struct pt_regs *, ctx) {
 
     u8 found_conn = 0;
     if (st_ptr) {
-        grpc_transports_t *t = bpf_map_lookup_elem(&ongoing_grpc_transports, &st_ptr);
+        const go_addr_key_t tr_key = {.pid = g_key.pid, .addr = (u64)st_ptr};
+        grpc_transports_t *t = bpf_map_lookup_elem(&ongoing_grpc_transports, &tr_key);
 
         bpf_dbg_printk("found t: %llx", t);
         if (t) {
@@ -668,6 +694,21 @@ int GUARDED_PROG(obi_uprobe_ClientConn_NewStream, struct pt_regs *, ctx) {
 
     clientConnStart(
         goroutine_addr, cc_ptr, ctx_ptr, method_ptr, method_len, go_obi_ctx__stack_off(ctx));
+
+    return 0;
+}
+
+// newClientStream(ctx, desc, cc, method, opts...), which both functions above start their stream with
+SEC("uprobe/grpc_newClientStream")
+int GUARDED_PROG(obi_uprobe_grpc_newClientStream, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/grpc_newClientStream ===");
+
+    clientConnStart(GOROUTINE_PTR(ctx),
+                    GO_PARAM4(ctx),
+                    GO_PARAM2(ctx),
+                    GO_PARAM5(ctx),
+                    GO_PARAM6(ctx),
+                    go_obi_ctx__stack_off(ctx));
 
     return 0;
 }
@@ -1010,18 +1051,9 @@ int GUARDED_PROG(obi_uprobe_transport_http2Client_NewStream_Returns, struct pt_r
 
 #define MAX_W_PTR_OFFSET 65535
 
-SEC("uprobe/grpcFramerWriteHeaders")
-int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders, struct pt_regs *, ctx) {
-    if (!g_bpf_header_propagation) {
-        return 0;
-    }
-
-    bpf_dbg_printk("=== uprobe/grpcFramerWriteHeaders ===");
-
+static __always_inline int
+on_grpcFramerWriteHeaders(struct pt_regs *ctx, off_table_t *ot, const u64 stream_id) {
     void *framer = GO_PARAM1(ctx);
-    off_table_t *ot = get_offsets_table();
-
-    const u64 stream_id = golang_stream_id(ctx, ot);
 
     if (!framer || stream_id == 0) {
         return 0;
@@ -1157,6 +1189,28 @@ done:
     return 0;
 }
 
+SEC("uprobe/grpcFramerWriteHeaders")
+int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation) {
+        return 0;
+    }
+
+    bpf_dbg_printk("=== uprobe/grpcFramerWriteHeaders ===");
+
+    return on_grpcFramerWriteHeaders(ctx, get_offsets_table(), golang_stream_id(ctx));
+}
+
+// A call to endWrite(framer) made by a copy of WriteHeaders in the writer of a connection
+SEC("uprobe/grpcFramerWriteHeaders_merged")
+int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders_merged, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation) {
+        return 0;
+    }
+
+    off_table_t *ot = get_offsets_table();
+    return on_grpcFramerWriteHeaders(ctx, ot, framer_headers_stream_id(ot, GO_PARAM1(ctx)));
+}
+
 static __always_inline int on_grpcFramerWriteContinuation(struct pt_regs *ctx) {
     if (!g_bpf_header_propagation || !g_bpf_probe_write_user_enabled) {
         return 0;
@@ -1269,7 +1323,7 @@ static __always_inline int on_grpcFramerWriteHeadersReturns(struct pt_regs *ctx)
                 };
                 sort_egress_key(&e_key);
                 tp_info_pid_t *tp_p = bpf_map_lookup_elem(&outgoing_trace_map, &e_key);
-                if (tp_p) {
+                if (tp_p && tp_p->pid == pid_from_pid_tgid(bpf_get_current_pid_tgid())) {
                     tp_p->written = 1;
                 }
             }

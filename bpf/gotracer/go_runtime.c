@@ -718,8 +718,108 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1, struct pt_regs *, ctx) {
     return 0;
 }
 
-SEC("uprobe/runtime_newproc1_return")
-int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
+enum {
+    // in runtime.g, unchanged since Go 1.17: the code address the goroutine starts at and its closure
+    k_g_sched_pc_pos = 64,
+    k_g_sched_ctxt_pos = 80,
+
+    // userspace reads what a function does from the executable (goexec.GoroutineFunc)
+    k_go_func_takes_jobs = 0x8000,
+    k_go_func_given_slots = 12,
+    k_go_func_max_nested = 4,
+};
+
+typedef struct go_goroutine_func_key {
+    u64 entry;
+    u64 exe; // _goroutine_funcs_id
+} go_goroutine_func_key_t;
+
+// The functions goroutines are started with: k_go_func_takes_jobs for one that loops over jobs, otherwise a bit for
+// each word of its closure that holds a func value it calls.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, go_goroutine_func_key_t);
+    __type(value, u16);
+    __uint(max_entries, 65536);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} go_goroutine_funcs SEC(".maps");
+
+// Reports whether new_goroutine was started for one piece of work: neither its function nor one that function is
+// given to run loops over jobs. False when that is not known.
+static __always_inline bool goroutine_has_one_job(const void *new_goroutine) {
+    go_goroutine_func_key_t key = {
+        .exe = go_offset_of(get_offsets_table(), (go_offset){.v = _goroutine_funcs_id}),
+    };
+    if (!key.exe ||
+        bpf_probe_read_user(&key.entry, sizeof(key.entry), new_goroutine + k_g_sched_pc_pos)) {
+        return false;
+    }
+
+    const u16 *start = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+    if (!start || *start & k_go_func_takes_jobs) {
+        return false;
+    }
+    if (!*start) {
+        return true;
+    }
+
+    u64 closures[k_go_func_max_nested] = {};
+    if (bpf_probe_read_user(
+            &closures[0], sizeof(closures[0]), new_goroutine + k_g_sched_ctxt_pos)) {
+        return false;
+    }
+    u32 known = 1;
+    for (u32 i = 0; i < k_go_func_max_nested; i++) {
+        if (i >= known) {
+            return true;
+        }
+        const void *closure = (const void *)closures[i];
+        if (bpf_probe_read_user(&key.entry, sizeof(key.entry), closure)) {
+            return false;
+        }
+        const u16 *func = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+        if (!func || *func & k_go_func_takes_jobs) {
+            return false;
+        }
+        if (!*func) {
+            continue;
+        }
+        u64 captured[k_go_func_given_slots] = {};
+        if (bpf_probe_read_user(captured, sizeof(captured), closure + sizeof(key.entry))) {
+            return false;
+        }
+        for (u32 slot = 0; slot < k_go_func_given_slots; slot++) {
+            if (!(*func & (1 << slot))) {
+                continue;
+            }
+            if (known >= k_go_func_max_nested) {
+                return false;
+            }
+            closures[known & (k_go_func_max_nested - 1)] = captured[slot];
+            known++;
+        }
+    }
+    return known <= k_go_func_max_nested;
+}
+
+// Records that creator started new_goroutine, and which request that makes it work for.
+static __always_inline void on_goroutine_created(const u32 pid, u64 creator, void *new_goroutine) {
+    const go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
+    goroutine_metadata metadata = {
+        .timestamp = bpf_ktime_get_ns(),
+        .parent = {.addr = creator, .pid = pid},
+    };
+
+    bpf_dbg_printk("goroutine_addr=%lx, parent_goroutine=%lx", new_goroutine, creator);
+    inherit_request(&metadata, goroutine_has_one_job(new_goroutine));
+
+    if (bpf_map_update_elem(&ongoing_goroutines, &g_key, &metadata, BPF_ANY)) {
+        bpf_dbg_printk("can't update active goroutine");
+    }
+}
+
+// new_goroutine is newproc1's result: AX at its RET, BX at the runqput call in runtime.newproc.func1
+static __always_inline int on_newproc1_returns(struct pt_regs *ctx, void *new_goroutine) {
     bpf_dbg_printk("=== uprobe/runtime_newproc1_return ===");
     void *creator_goroutine_addr = GOROUTINE_PTR(ctx);
     const u64 pid_tid = bpf_get_current_pid_tgid();
@@ -729,8 +829,7 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
     bpf_dbg_printk("creator_goroutine_addr=%lx", creator_goroutine_addr);
 
     // The result of newproc1 is the new goroutine
-    void *goroutine_addr = (void *)GO_PARAM1(ctx);
-    go_addr_key_t g_key = {.addr = (u64)goroutine_addr, .pid = pid};
+    go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
 
     // Lookup the newproc1 invocation metadata
     new_func_invocation_t *invocation = bpf_map_lookup_elem(&newproc1, &c_key);
@@ -740,37 +839,40 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
     }
 
     // The parent goroutine is the second argument of newproc1
-    void *parent_goroutine = (void *)invocation->parent;
-    bpf_dbg_printk("parent_goroutine=%lx", parent_goroutine);
-
-    bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
-
-    go_addr_key_t p_key = {.addr = (u64)parent_goroutine, .pid = pid};
-
-    goroutine_metadata *g_metadata =
-        (goroutine_metadata *)bpf_map_lookup_elem(&ongoing_goroutines, &p_key);
-
-    if (g_metadata) {
-        // Don't create cycles at one level on immediate goroutine reuse
-        if (g_metadata->parent.addr == (u64)goroutine_addr) {
-            bpf_dbg_printk("avoiding cycle %llx -> %llx", parent_goroutine, goroutine_addr);
-            goto done;
-        }
-    }
-
-    goroutine_metadata metadata = {
-        .timestamp = bpf_ktime_get_ns(),
-        .parent = p_key,
-    };
-
-    if (bpf_map_update_elem(&ongoing_goroutines, &g_key, &metadata, BPF_ANY)) {
-        bpf_dbg_printk("can't update active goroutine");
-    }
+    on_goroutine_created(pid, invocation->parent, new_goroutine);
 
 done:
     // Delete any stale info on go_trace_map
     bpf_map_delete_elem(&go_trace_map, &g_key);
     bpf_map_delete_elem(&newproc1, &c_key);
+
+    return 0;
+}
+
+SEC("uprobe/runtime_newproc1_return")
+int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
+    return on_newproc1_returns(ctx, (void *)GO_PARAM1(ctx));
+}
+
+SEC("uprobe/runtime_newproc1_return_bx")
+int GUARDED_PROG(obi_uprobe_runtime_newproc1_return_bx, struct pt_regs *, ctx) {
+    return on_newproc1_returns(ctx, (void *)GO_PARAM2(ctx));
+}
+
+// The call runqput(pp, newg, next) in runtime.newproc.func1, for builds where newproc1 is part of that function.
+// It runs on the scheduler's stack of the thread whose goroutine ran the go statement.
+SEC("uprobe/runtime_newproc_merged")
+int GUARDED_PROG(obi_uprobe_runtime_newproc_merged, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/runtime_newproc_merged ===");
+    void *new_goroutine = (void *)GO_PARAM2(ctx);
+    const u32 pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+    const u64 curg_pos = go_offset_of(get_offsets_table(), (go_offset){.v = _runtime_m_curg_pos});
+
+    on_goroutine_created(
+        pid, goroutine_on_thread((u64)GOROUTINE_PTR(ctx), curg_pos), new_goroutine);
+
+    const go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
+    bpf_map_delete_elem(&go_trace_map, &g_key);
 
     return 0;
 }
@@ -1275,15 +1377,17 @@ enum gstatus {
 //  uint64                     procid;               /*    64     8 */
 //  ...
 // }
-enum offsets : u8 {
-    k_g_m_off = 0x30,
-};
 
 SEC("uprobe/runtime.goexit1")
 int GUARDED_PROG(obi_uprobe_runtime_goexit1, struct pt_regs *, ctx) {
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, GOROUTINE_PTR(ctx));
     bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
+    // the request this goroutine served, if any, ends with it: goroutines it started and that outlive it
+    // (connection writers, lazily started workers) are no longer part of that request
+    bpf_map_delete_elem(&go_trace_map, &g_key);
+    // a request read by this goroutine that it never served must not reach the next goroutine at this address
+    bpf_map_delete_elem(&go_kernel_server_tp, &g_key);
     return 0;
 }
 

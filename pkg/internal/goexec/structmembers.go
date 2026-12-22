@@ -132,6 +132,7 @@ const (
 	CcTLSPos
 	CcTLSVendoredPos
 	ScConnPos
+	ScConnInternalPos
 	CRwcPos
 	CTlsPos
 	TextReaderRPos
@@ -264,6 +265,12 @@ const (
 	GrpcSyscallConnTypeAddress
 	TLSConnTypeAddress
 	TCPConnTypeAddress
+	// RuntimeMCurgPos is the offset of curg, the goroutine a thread runs, in runtime.m
+	RuntimeMCurgPos
+	// GoroutineFuncsID names the executable in the map of its goroutine functions, 0 when they are not known
+	GoroutineFuncsID
+	// GoProbesAttached is 1 once every probe of the executable is attached
+	GoProbesAttached
 )
 
 //go:embed offsets.json
@@ -479,10 +486,11 @@ var structMembers = map[string]structInfo{
 			"Fields": MetaHeadersFrameFieldsPtrPos,
 		},
 	},
+	// its own offset: an executable may also hold golang.org/x/net/http2.serverConn, which is laid out differently
 	"net/http/internal/http2.serverConn": {
 		lib: "go",
 		fields: map[string]GoOffset{
-			"conn": ScConnPos,
+			"conn": ScConnInternalPos,
 		},
 	},
 	"net.TCPConn": {
@@ -883,7 +891,7 @@ func (in *inspection) structMemberOffsets() (FieldOffsets, error) {
 	log().Debug("Can't read all offsets from DWARF info. Checking in prefetched database")
 
 	// if it is not possible, query from prefetched offsets
-	return structMemberPreFetchedOffsets(elfFile, offs)
+	return prefetchedOffsetsFor(elfFile, offs, in)
 }
 
 func offsetsForLibVersions(fieldOffsets FieldOffsets, libVersions map[string]string, log *slog.Logger) FieldOffsets {
@@ -1026,6 +1034,15 @@ func cleanLibVersion(version string, found bool, lib string, log *slog.Logger) s
 }
 
 func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets) (FieldOffsets, error) {
+	return prefetchedOffsetsFor(elfFile, fieldOffsets, nil)
+}
+
+// prefetchedOffsetsFor looks the offsets up in the prefetched database by library version.
+// For an executable that recorded no module list (rules_go builds), and when in is given,
+// it takes grpc-go's version from the binary's user-agent text, the x/net HTTP/2 layout
+// switch and any field still unknown from the runtime type descriptors, and checks every
+// database offset against those descriptors.
+func prefetchedOffsetsFor(elfFile *elf.File, fieldOffsets FieldOffsets, in *inspection) (FieldOffsets, error) {
 	log := log().With("function", "structMemberPreFetchedOffsets")
 	offs, err := offsets.Read(bytes.NewBufferString(prefetchedOffsets))
 	if err != nil {
@@ -1035,7 +1052,22 @@ func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets)
 	if err != nil {
 		return nil, fmt.Errorf("searching for library versions: %w", err)
 	}
+	var layouts runtimeStructs
+	if in != nil && len(libVersions.versions) == 1 {
+		// "go" is the only version known: the build recorded no module list
+		in.noModuleList = true
+		if v := embeddedGRPCVersion(elfFile); v != "" {
+			libVersions.versions[grpcModule] = v
+			log.Debug("grpc-go version read from its user-agent text", "version", v)
+		}
+		layouts, err = in.runtimeStructLayouts(wantedRuntimeStructs())
+		if err != nil {
+			log.Debug("can't read struct layouts from the runtime type descriptors", "error", err)
+			layouts = nil
+		}
+	}
 	fieldOffsets = offsetsForLibVersions(fieldOffsets, libVersions.versions, log)
+	setLayoutVersionSwitches(fieldOffsets, libVersions.versions, layouts)
 	setGoAutoSDKActivationSupport(fieldOffsets, libVersions, elfFile)
 	// after putting the offsets.json in a Go structure, we search all the
 	// structMembers elements on it, to get the annotated offsets
@@ -1044,6 +1076,10 @@ func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets)
 		version = cleanLibVersion(version, ok, strInfo.lib, log)
 		for fieldName, constantName := range strInfo.fields {
 			if _, found := fieldOffsets[constantName]; found {
+				continue
+			}
+
+			if renamedStruct(offs, strName, fieldName, constantName, version) {
 				continue
 			}
 
@@ -1061,11 +1097,52 @@ func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets)
 			fieldOffsets[constantName] = offset
 		}
 	}
+	if layouts != nil {
+		applyRuntimeLayouts(fieldOffsets, layouts, log)
+	}
 	version, ok := libVersions.versions["go"]
 	resolveNestedStructPreFetchedOffsets(
 		offs, fieldOffsets, cleanLibVersion(version, ok, "go", log), log,
 	)
 	return fieldOffsets, nil
+}
+
+// renamedStruct reports whether a library knows a struct under another name at a version: the
+// database ends before that version, and the versions of another struct of the library with the same
+// offset constant have begun. net/http.http2ClientConn is net/http/internal/http2.ClientConn since
+// Go 1.27, for example, and the last layout under the old name says nothing about the new one.
+func renamedStruct(offs *offsets.Track, strName, fieldName string, constant GoOffset, libVersion string) bool {
+	target, err := version.NewVersion(libVersion)
+	if err != nil {
+		return false
+	}
+	field, ok := offs.Data[strName][fieldName]
+	if !ok {
+		return false
+	}
+	newest, err := version.NewVersion(field.Versions.Newest)
+	if err != nil || !target.GreaterThan(newest) {
+		return false
+	}
+	for otherName, other := range structMembers {
+		if otherName == strName || other.lib != structMembers[strName].lib {
+			continue
+		}
+		for otherField, otherConstant := range other.fields {
+			if otherConstant != constant {
+				continue
+			}
+			successor, ok := offs.Data[otherName][otherField]
+			if !ok {
+				continue
+			}
+			oldest, err := version.NewVersion(successor.Versions.Oldest)
+			if err == nil && oldest.GreaterThan(newest) && !target.LessThan(oldest) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func prefetchedGoRuntimeGCGoalOffset(offs *offsets.Track, goVersion string) (uint64, bool) {
